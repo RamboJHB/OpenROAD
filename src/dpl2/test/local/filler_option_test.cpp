@@ -53,7 +53,8 @@ struct OptionFixture
                 const std::vector<FillerRect>& fillers,
                 std::string candidates = "F2 F1",
                 bool followOrder = true,
-                int widthDbu = 5)
+                int widthDbu = 5,
+                const std::string& dontUseMasters = "")
       : siteWidth(widthDbu)
   {
     db.coreSite.name_ = "CORE";
@@ -89,6 +90,11 @@ struct OptionFixture
     }
     for (int width : {1, 2, 3}) {
       addMaster("S" + std::to_string(width), 1000 + width, width, 1, false);
+    }
+    auto& library = db.design.getLibAcc();
+    std::istringstream excluded(dontUseMasters);
+    for (std::string name; excluded >> name;) {
+      library.lib_cells_.at(library.findModule(name).getIndexValue()).dont_use_ = true;
     }
     for (int row = 0; row < kRows; ++row) {
       auto& physicalRow = db.desMgr().addRow(
@@ -259,6 +265,42 @@ struct OptionFixture
     return widths;
   }
 };
+
+TEST(FillerSetting, SkipsDontUseMastersAndPreservesConfiguredOrder)
+{
+  fake_udm::DesignDb db;
+  const auto& first = db.addMaster("F1", 1, 5, 8, true);
+  const auto& excluded = db.addMaster("F2", 2, 10, 8, true);
+  const auto& third = db.addMaster("F3", 3, 15, 8, true);
+  auto& libCell = db.design.getLibAcc().lib_cells_.at(2);
+  EXPECT_FALSE(libCell.getDontUse());
+  libCell.dont_use_ = true;
+  EXPECT_TRUE(libCell.getDontUse());
+
+  fillerSetting setting(&db.design);
+  setting.addFillerCell("F2 F2");
+  EXPECT_TRUE(setting.getFillerCells().empty());
+  EXPECT_TRUE(setting.getFillerPhysCells().empty());
+  setting.addFillerCell("F2 F3 F1 F3 F2");
+  setting.addFillerCell("F1 F2 F3");
+  EXPECT_EQ(setting.getFillerCells(),
+            (std::vector<eLIB::LibCellID>{third.getLibCellId(), first.getLibCellId()}));
+  EXPECT_EQ(setting.getFillerPhysCells(), (std::vector<const eLIB::PhysLibCell*>{&third, &first}));
+  EXPECT_FALSE(setting.isFillerCell(excluded.getLibCellId()));
+}
+
+TEST(FillerSetting, RetileUsesAllowedMastersWhenPreferredMasterIsDontUse)
+{
+  OptionFixture f("", {{10, 2, 6}, {20, 2, 1}}, "F1 F2", true, 5, "F1");
+  const Node* excluded = f.dp->getNetwork()->getNode(f.fillerIds.at(1));
+  ASSERT_NE(excluded, nullptr);
+  EXPECT_FALSE(excluded->isFiller());
+  EXPECT_FALSE(f.dp->getFillerSetting()->isFillerCell(f.master("F1").getLibCellId()));
+  const auto result = f.repair(0, 12, 2, 2);
+  ASSERT_TRUE(result.hasSolution);
+  EXPECT_EQ(f.addWidths(result), (std::vector<int>{2, 2}));
+  EXPECT_EQ(f.dp->getGrid()->gridPixel(GridX{20}, GridY{2})->cell, excluded);
+}
 
 TEST(FillerAvoidPattern,
      ParsesAbsoluteSymmetricWidthsAndRejectsMalformedInputAtomically)

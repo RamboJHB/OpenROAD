@@ -34,6 +34,9 @@ fillerSetting::addFillerCell(std::string fillerCellName)
         if (libCell == nullptr) {
             throw std::invalid_argument("unknown filler cell: " + cellName);
         }
+        if (libCell->getDontUse()) {
+            continue;
+        }
         const PhysLibCell& pell = design_->getLibAcc().getPhysLibCell(libCell->getId());
         const eLIB::LibCellID id = pell.getLibCellId();
         if (std::find(core_.begin(), core_.end(), id) == core_.end()) {

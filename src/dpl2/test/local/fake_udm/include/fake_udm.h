@@ -739,9 +739,11 @@ class LibCell
  public:
   int getId() const { return id_; }
   const std::string& getName() const { return name_; }
+  bool getDontUse() const { return dont_use_; }
   eFNL::ModuleID getMaster() const;
   int id_ = -1;
   std::string name_;
+  bool dont_use_ = false;
 };
 
 inline const LibCell& PhysLibCell::getLibCell() const
