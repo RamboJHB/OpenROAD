@@ -8,9 +8,7 @@
 // candidates were tried, what blocked them, where it grew next. Lines are
 // prefixed "[fr][stage]" and go to stdout.
 //
-// ON by default -- a runtime run that gets a surprising answer should
-// already have the evidence, without a rebuild and a rerun. FR_VERBOSE=0
-// silences it. Logging never changes what the search does or accepts.
+// Logging is off by default. Set FR_VERBOSE=1 to trace repair decisions.
 
 #pragma once
 
@@ -47,11 +45,10 @@ inline std::string show(const Region& r)
   return cat(show(r.x), " rows[", r.rowLo, ',', r.rowHi, ']');
 }
 
-// Honours FR_VERBOSE: unset -> on, "0" -> off, anything else -> on.
 inline bool debugLoggingDefault()
 {
   const char* env = std::getenv("FR_VERBOSE");
-  return env == nullptr || std::strcmp(env, "0") != 0;
+  return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
 }
 
 struct DebugField
@@ -63,7 +60,7 @@ struct DebugField
 class DebugLog
 {
  public:
-  explicit DebugLog(bool enabled = true) : enabled_(enabled) {}
+  explicit DebugLog(bool enabled = debugLoggingDefault()) : enabled_(enabled) {}
 
   bool enabled() const { return enabled_; }
 

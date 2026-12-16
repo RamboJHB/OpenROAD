@@ -106,7 +106,7 @@ struct RepairConfig
   // Authoritative horizontal rule reach, in DBU. Runtime supplies the whole
   // checker rule deck; portable tests may use their reported rule distances.
   DbCoord ruleDistance = 0;
-  bool verbose = true;            // [fr] transcript; FR_VERBOSE=0 silences
+  bool verbose = debugLoggingDefault();
 
   bool valid() const
   {

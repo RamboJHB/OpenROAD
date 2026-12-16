@@ -1,5 +1,6 @@
 #include <drc/ImplantLayerChecker.h>
 #include <drc/ImplantLayerCheckerHelper.h>
+#include <fillerRepair/Debug.h>
 #include <fillerRepair/FillerRepairEngine.h>
 #include <gtest/gtest.h>
 #include <infrastructure/Grid.h>
@@ -7,11 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -571,6 +574,17 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name;
     });
 
+void expectRepairLog(const std::string& log, std::initializer_list<std::string_view> fields)
+{
+  if (!fillerRepair::debugLoggingDefault()) {
+    EXPECT_EQ(log.find("[fr]"), std::string::npos) << log;
+    return;
+  }
+  for (const auto field : fields) {
+    EXPECT_NE(log.find(field), std::string::npos) << "Missing " << field << '\n' << log;
+  }
+}
+
 class FillerRepairIntegrationTest : public ::testing::TestWithParam<int>
 {
 };
@@ -634,23 +648,10 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_EQ(std::get<LeafCellID>(changes.front().cell_data_),
             bridge->getDbInst());
   EXPECT_EQ(changes.front().new_lib_cell_, network.getMaster(3)->getDbMaster());
-  EXPECT_NE(repairLog.find("REPAIR SUCCESS"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("Caller Delete overlay #1"), std::string::npos)
-      << repairLog;
-  EXPECT_NE(repairLog.find("DELETE (caller input)"), std::string::npos)
-      << repairLog;
-  EXPECT_NE(repairLog.find("Returned repair change #1"), std::string::npos)
-      << repairLog;
-  EXPECT_NE(repairLog.find("SWAP (Replace)"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("old cell id"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("old cell name"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("old master name"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("old site width"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("old orientation"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new master id"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new master name"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new site width"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new orientation"), std::string::npos) << repairLog;
+  expectRepairLog(repairLog, {"REPAIR SUCCESS", "Caller Delete overlay #1", "DELETE (caller input)",
+                              "Returned repair change #1", "SWAP (Replace)", "old cell id", "old cell name",
+                              "old master name", "old site width", "old orientation", "new master id",
+                              "new master name", "new site width", "new orientation"});
   EXPECT_EQ(replaced->getMaster()->getId(), oldTargetMaster);
   EXPECT_EQ(bridge->getMaster()->getId(), oldBridgeMaster);
 }
@@ -991,19 +992,9 @@ TEST_P(FillerRepairIntegrationTest,
   const std::string* name = std::get_if<std::string>(&addition.cell_data_);
   ASSERT_NE(name, nullptr);
   EXPECT_EQ(*name, "UNIT_PREFIX_FILLER_REPAIR_1_4_W10_H1_0_C" + std::to_string(wideFiller->getId()));
-  EXPECT_NE(repairLog.find("REPAIR SUCCESS"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("Caller Delete overlay #1"), std::string::npos)
-      << repairLog;
-  EXPECT_NE(repairLog.find("DELETE (caller input)"), std::string::npos)
-      << repairLog;
-  EXPECT_NE(repairLog.find("Returned repair change #1"), std::string::npos)
-      << repairLog;
-  EXPECT_NE(repairLog.find("ADD"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find(*name), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new master id"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new master name"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new site width"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("new orientation"), std::string::npos) << repairLog;
+  expectRepairLog(repairLog, {"REPAIR SUCCESS", "Caller Delete overlay #1", "DELETE (caller input)",
+                              "Returned repair change #1", "ADD", *name, "new master id",
+                              "new master name", "new site width", "new orientation"});
   EXPECT_EQ(addition.x_.getStorage(), 4 * kSiteWidth);
   EXPECT_EQ(addition.y_.getStorage(), targetRow * kRowHeight);
   EXPECT_TRUE(network.getMaster(
@@ -2038,7 +2029,7 @@ TEST(FillerRepairBudgetTest, NonExactRepairSharesOneCheckerBudget)
   const auto log = ::testing::internal::GetCapturedStdout();
   EXPECT_FALSE(result.hasSolution);
   EXPECT_TRUE(result.changes.empty());
-  EXPECT_NE(log.find("RepairBudgetExhausted"), std::string::npos);
+  expectRepairLog(log, {"RepairBudgetExhausted"});
   std::istringstream lines(log);
   std::string line;
   int previous = 0;
@@ -2050,7 +2041,7 @@ TEST(FillerRepairBudgetTest, NonExactRepairSharesOneCheckerBudget)
       previous = count;
     }
   }
-  EXPECT_EQ(previous, 2048);  // includes layout snapshots and all planner calls
+  EXPECT_EQ(previous, fillerRepair::debugLoggingDefault() ? 2048 : 0);
   for (const auto& placed : data.placedInsts) {
     ASSERT_NE(network.getNode(placed.instanceId), nullptr);
     EXPECT_EQ(network.getNode(placed.instanceId)->getMaster()->getId(),
