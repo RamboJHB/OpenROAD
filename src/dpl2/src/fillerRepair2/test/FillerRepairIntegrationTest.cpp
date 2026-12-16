@@ -990,7 +990,7 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_EQ(addition.op_, OpType::Add);
   const std::string* name = std::get_if<std::string>(&addition.cell_data_);
   ASSERT_NE(name, nullptr);
-  EXPECT_EQ(*name, "UNIT_PREFIX_FILLER_REPAIR_1_4_W10_H1_0");
+  EXPECT_EQ(*name, "UNIT_PREFIX_FILLER_REPAIR_1_4_W10_H1_0_C" + std::to_string(wideFiller->getId()));
   EXPECT_NE(repairLog.find("REPAIR SUCCESS"), std::string::npos) << repairLog;
   EXPECT_NE(repairLog.find("Caller Delete overlay #1"), std::string::npos)
       << repairLog;
@@ -999,9 +999,7 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_NE(repairLog.find("Returned repair change #1"), std::string::npos)
       << repairLog;
   EXPECT_NE(repairLog.find("ADD"), std::string::npos) << repairLog;
-  EXPECT_NE(repairLog.find("UNIT_PREFIX_FILLER_REPAIR_1_4_W10_H1_0"),
-            std::string::npos)
-      << repairLog;
+  EXPECT_NE(repairLog.find(*name), std::string::npos) << repairLog;
   EXPECT_NE(repairLog.find("new master id"), std::string::npos) << repairLog;
   EXPECT_NE(repairLog.find("new master name"), std::string::npos) << repairLog;
   EXPECT_NE(repairLog.find("new site width"), std::string::npos) << repairLog;
@@ -1897,7 +1895,7 @@ TEST_P(FillerRepairIntegrationTest, RetilingCanChangeTheSeedAddMasterInPlace)
   EXPECT_EQ(addition.orientation_, PhysOrientationE::MX);
   const auto* name = std::get_if<std::string>(&addition.cell_data_);
   ASSERT_NE(name, nullptr);
-  EXPECT_EQ(*name, "FILLER_REPAIR_1_3_W10_H1_0");
+  EXPECT_EQ(*name, "FILLER_REPAIR_1_3_W10_H1_0_C" + std::to_string(removed->getId()));
   const auto checked
       = checker.checkPlaceWithOverlays(
           request, fullGuard, {candidateChanges(result.changes)});

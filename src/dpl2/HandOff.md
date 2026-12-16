@@ -167,12 +167,13 @@ it does not retile pre-existing forbidden pairs. Site/orientation checks
 precede Add ranking.
 
 Generated filler names append
-`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>`
+`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>_C<targetId>`
 to the configured prefix, inserting one separator underscore only when the
 prefix does not already end in one. An empty or absent prefix uses
 `FILLER_REPAIR_` directly.
-A deterministic suffix avoids live-name and same-candidate Add collisions.
-DePlace findLeg uses `DPL_STD_<row>_<column>_M<LibCellID-index>`, also with
+Repair uses the target Node ID without scanning UDM names. Commit rejects
+collisions if the same name is still in use.
+DePlace findLeg uses `DPL_STD_<row>_<column>_M<LibCellID-index>` with
 collision suffixes. CellChangeRecord coordinates are core-relative DBU;
 filler commit converts them to absolute DB coordinates. The caller uses the
 same core offset when creating a std Add's UDM instance.
@@ -340,7 +341,7 @@ a UDM ID/tombstone rather than restoring the UDM byte-for-byte.
   with the authoritative Network/Grid placement and filler UDM changes.
   The preflight rejects ordinary invalid batches before mutation; commit has
   no rollback journal for allocation failures or unexpected UDM exceptions.
-- Name generation scans live Network nodes. If the caller retains a removed
+- Std-cell name generation scans live Network nodes. If the caller retains a removed
   std instance only in UDM, a later generated-name collision can be rejected
   by commit; callers must manage the corresponding UDM lifecycle.
 - The local OpenROAD importer projects ODB into fake UDM. Filler commits and

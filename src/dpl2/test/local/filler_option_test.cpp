@@ -465,7 +465,7 @@ TEST(FillerAvoidPattern, ExactCoverDoesNotRetileExistingForbiddenPairs)
   EXPECT_EQ(result.changes.front().cell_data_, CellData{f.fillerIds[0]});
 }
 
-TEST(FillerRetileCommit, GeneratedNameRemainsUniqueAfterCommittedFillerMoves)
+TEST(FillerRetileCommit, GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames)
 {
   OptionFixture f("", {{10, 2, 2}});
   const auto record = [&](OpType op,
@@ -505,6 +505,8 @@ TEST(FillerRetileCommit, GeneratedNameRemainsUniqueAfterCommittedFillerMoves)
   ASSERT_NE(firstAdd, first.changes.end());
   const std::string originalName
       = std::get<std::string>(firstAdd->cell_data_);
+  const std::string namePrefix = "ECOFILLER_FILLER_REPAIR_2_10_W5_H1_0_C";
+  EXPECT_EQ(originalName, namePrefix + std::to_string(f.dp->getNetwork()->getNode(f.fillerIds[0])->getId()));
   ASSERT_TRUE(commitRepair(first, "FIRST_TARGET"));
 
   auto* grid = f.dp->getGrid();
@@ -519,10 +521,9 @@ TEST(FillerRetileCommit, GeneratedNameRemainsUniqueAfterCommittedFillerMoves)
        {OpType::Add, std::string("REOPENED_FILLER"), eUTL::UvDist(10 * f.siteWidth),
         eUTL::UvDist(2 * OptionFixture::kHeight), eLIB::LibCellID(),
         f.master("F2").getLibCellId(), OptionFixture::orientation(2)}}));
-  // Reserve the first suffix too: names must be read from the current DB.
-  const Node* other = grid->gridPixel(GridX{25}, GridY{2})->cell;
-  f.db.desMgr().cells_.at(other->getDbInst()).name = originalName + "_1";
-  f.fillerIds[0] = grid->gridPixel(GridX{10}, GridY{2})->cell->getDbInst();
+  const Node* reopened = grid->gridPixel(GridX{10}, GridY{2})->cell;
+  ASSERT_NE(reopened, nullptr);
+  f.fillerIds[0] = reopened->getDbInst();
   const auto second = f.repair(0, 11, 2);
   ASSERT_TRUE(second.hasSolution);
   ASSERT_EQ(second.changes.size(), 2u);
@@ -530,9 +531,17 @@ TEST(FillerRetileCommit, GeneratedNameRemainsUniqueAfterCommittedFillerMoves)
     return change.op_ == OpType::Add;
   });
   ASSERT_NE(secondAdd, second.changes.end());
-  EXPECT_EQ(std::get<std::string>(secondAdd->cell_data_),
-            originalName + "_2");
+  const auto& secondName = std::get<std::string>(secondAdd->cell_data_);
+  EXPECT_EQ(secondName, namePrefix + std::to_string(reopened->getId()));
+  EXPECT_NE(secondName, originalName);
+
+  // Only commit checks for a live name collision.
+  const Node* other = grid->gridPixel(GridX{25}, GridY{2})->cell;
+  auto& otherName = f.db.desMgr().cells_.at(other->getDbInst()).name;
+  const auto savedName = otherName;
+  otherName = secondName;
   const auto repeated = f.repair(0, 11, 2);
+  otherName = savedName;
   ASSERT_TRUE(repeated.hasSolution);
   ASSERT_EQ(repeated.changes.size(), 2u);
   const auto repeatedAdd = std::find_if(repeated.changes.begin(), repeated.changes.end(), [](const auto& change) {
