@@ -345,6 +345,13 @@ TEST(DePlaceResizeMove, OriginalPositionSupportsSizeDownAndSizeUp)
   }
 }
 
+CellChangeRecord moveFiller(const Node* node, int x)
+{
+  const auto master = node->getMaster()->getDbMaster();
+  return {OpType::Replace, node->getDbInst(), UvDist(x), UvDist(node->getBottom().v),
+          master, master, node->getOrient()};
+}
+
 TEST(DePlaceResizeMove, RepeatedResizeCommitsKeepNamesUniqueAndRejectStaleAdds)
 {
   for (bool moveFirst : {false, true}) {
@@ -367,12 +374,7 @@ TEST(DePlaceResizeMove, RepeatedResizeCommitsKeepNamesUniqueAndRejectStaleAdds)
       Node* neighbor = dp.getGrid()->gridPixel(GridX{12}, GridY{2})->cell;
       ASSERT_NE(neighbor, nullptr);
       ASSERT_TRUE(neighbor->isFiller());
-      const auto move = [](const Node* node, int x) {
-        const auto master = node->getMaster()->getDbMaster();
-        return CellChangeRecord{OpType::Replace, node->getDbInst(), UvDist(x),
-            UvDist(node->getBottom().v), master, master, node->getOrient()};
-      };
-      ASSERT_TRUE(dp.commit({move(generated, 12), move(neighbor, 10)}));
+      ASSERT_TRUE(dp.commit({moveFiller(generated, 12), moveFiller(neighbor, 10)}));
       fixture.expectConsistent();
     }
     std::vector<CellChangeRecord> grow;
@@ -402,6 +404,64 @@ TEST(DePlaceResizeMove, RepeatedResizeCommitsKeepNamesUniqueAndRejectStaleAdds)
     ASSERT_NE(added, nullptr);
     EXPECT_EQ(fixture.checker()->cellName(added), nameBase + "1");
   }
+}
+
+TEST(DePlaceResizeMove, InterleavedEditsAndFillerCommitsKeepNamesUnique)
+{
+  constexpr int rounds = 1000;
+  ResizeMoveFixture fixture;
+  auto& dp = fixture.dp();
+  auto* network = dp.getNetwork();
+  const auto id = fixture.target()->getDbInst();
+  const auto liveCount = network->getNodes().size();
+  const auto at = [&](int x, int row) { return dp.getGrid()->gridPixel(GridX{x}, GridY{row})->cell; };
+  std::set<std::string> history;
+  for (int round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    std::vector<CellChangeRecord> stale, shrink, grow;
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 16), stale));
+
+    // An unrelated filler edit happens between the probe and its commit.
+    const Node* old = at(18, 0);
+    ASSERT_NE(old, nullptr);
+    ASSERT_TRUE(old->isFiller());
+    const auto master = old->getMaster()->getDbMaster();
+    const auto manual = "MANUAL_FILL_" + std::to_string(round);
+    ASSERT_TRUE(dp.commit({{OpType::Delete, old->getDbInst(), UvDist(18), UvDist(0), master, master, old->getOrient()},
+                           {OpType::Add, manual, UvDist(18), UvDist(0), LibCellID(), master, old->getOrient()}}));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+    ASSERT_EQ(fixture.checker()->cellName(at(18, 0)), manual);
+    ASSERT_TRUE(history.insert(manual).second);
+    const auto before = fixture.snapshot();
+    ASSERT_FALSE(dp.commit(stale));
+    ASSERT_EQ(fixture.snapshot(), before);
+
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 16), shrink));
+    const auto names = fillerAddNames(shrink);
+    ASSERT_EQ(names.size(), 1u);
+    ASSERT_TRUE(names.front().ends_with("_F" + std::to_string(2 * round + 1)));
+    ASSERT_TRUE(dp.commit(shrink));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+    const Node* added = at(10, 2);
+    const Node* previous = at(12, 2);
+    ASSERT_TRUE(added->isFiller() && previous->isFiller());
+    ASSERT_EQ(fixture.checker()->cellName(added), names.front());
+    ASSERT_TRUE(history.insert(names.front()).second);
+
+    // Keep this round's filler live at x=12 while the next ECO reopens x=10.
+    const auto previousId = previous->getDbInst();
+    ASSERT_TRUE(dp.commit({moveFiller(added, 12), moveFiller(previous, 10)}));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 1), grow));
+    ASSERT_TRUE(dp.commit(grow));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+    ASSERT_EQ(network->getNode(previousId), nullptr);
+    ASSERT_EQ(at(12, 2), added);
+    ASSERT_EQ(fixture.checker()->cellName(added), names.front());
+    ASSERT_EQ(network->getNodes().size(), liveCount);
+    ASSERT_EQ(network->getFillerSerial(), 2u * (round + 1));
+  }
+  EXPECT_EQ(history.size(), 2u * rounds);
 }
 
 TEST(DePlaceResizeMove, CommitIndependentRepairsFromOnePlacement)
