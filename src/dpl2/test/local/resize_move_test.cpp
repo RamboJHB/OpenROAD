@@ -118,7 +118,7 @@ class ResizeMoveFixture
       addPhysical(123, 10, 13, 2);
     }
     for (auto& [id, physical] : design_->desMgr()->cells_) {
-      physical.name = "RESIZE_" + std::to_string(id.getIndexValue());
+      design_->desMgr()->setCellName(id, "RESIZE_" + std::to_string(id.getIndexValue()));
       physical.origin = eUTL::Point2D(physical.origin.getX(),
                                       physical.origin.getY() + eUTL::UvDist(offsetY_));
     }
@@ -308,6 +308,17 @@ void expectSameRecord(const CellChangeRecord& actual, const CellChangeRecord& ex
                       expected.orig_lib_cell_, expected.new_lib_cell_, expected.orientation_));
 }
 
+std::vector<std::string> fillerAddNames(const std::vector<CellChangeRecord>& changes)
+{
+  std::vector<std::string> names;
+  for (const auto& change : changes) {
+    if (change.op_ == OpType::Add) {
+      names.push_back(std::get<std::string>(change.cell_data_));
+    }
+  }
+  return names;
+}
+
 TEST(DePlaceResizeMove, OriginalPositionSupportsSizeDownAndSizeUp)
 {
   for (const int master : {16, 9}) {
@@ -332,6 +343,80 @@ TEST(DePlaceResizeMove, OriginalPositionSupportsSizeDownAndSizeUp)
     EXPECT_EQ(fixture.target(), original);
     fixture.expectConsistent();
   }
+}
+
+TEST(DePlaceResizeMove, RepeatedResizeCommitsKeepNamesUniqueAndRejectStaleAdds)
+{
+  for (bool moveFirst : {false, true}) {
+    SCOPED_TRACE(moveFirst);
+    ResizeMoveFixture fixture;
+    auto& dp = fixture.dp();
+    const auto id = fixture.target()->getDbInst();
+    const auto targetId = fixture.target()->getId();
+    const auto nameBase = "RESIZE_FILL_FILLER_REPAIR_2_10_W2_H1_0_C" + std::to_string(targetId) + "_F";
+    std::vector<CellChangeRecord> first;
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 16), first));
+    ASSERT_EQ(fillerAddNames(first), std::vector<std::string>{nameBase + "0"});
+    ASSERT_TRUE(dp.commit(first));
+    fixture.expectConsistent();
+    Node* generated = dp.getGrid()->gridPixel(GridX{10}, GridY{2})->cell;
+    ASSERT_NE(generated, nullptr);
+    ASSERT_TRUE(generated->isFiller());
+    const auto firstId = generated->getDbInst();
+    if (moveFirst) {
+      Node* neighbor = dp.getGrid()->gridPixel(GridX{12}, GridY{2})->cell;
+      ASSERT_NE(neighbor, nullptr);
+      ASSERT_TRUE(neighbor->isFiller());
+      const auto move = [](const Node* node, int x) {
+        const auto master = node->getMaster()->getDbMaster();
+        return CellChangeRecord{OpType::Replace, node->getDbInst(), UvDist(x),
+            UvDist(node->getBottom().v), master, master, node->getOrient()};
+      };
+      ASSERT_TRUE(dp.commit({move(generated, 12), move(neighbor, 10)}));
+      fixture.expectConsistent();
+    }
+    std::vector<CellChangeRecord> grow;
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 1), grow));
+    ASSERT_TRUE(fillerAddNames(grow).empty());
+    ASSERT_TRUE(dp.commit(grow));
+    fixture.expectConsistent();
+    ASSERT_EQ(dp.getNetwork()->getNode(firstId) != nullptr, moveFirst);
+
+    // Releasing exactly the same gap must use the next committed serial.
+    std::vector<CellChangeRecord> next;
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 16), next));
+    ASSERT_EQ(fillerAddNames(next), std::vector<std::string>{nameBase + "1"});
+    // Even if the old name is free again, a stale plan cannot consume its serial twice.
+    const auto before = fixture.snapshot();
+    EXPECT_FALSE(dp.commit(first));
+    EXPECT_EQ(fixture.snapshot(), before);
+    ASSERT_TRUE(dp.commit(next));
+    fixture.expectConsistent();
+    EXPECT_EQ(fixture.target()->getId(), targetId);
+    if (moveFirst) {
+      ASSERT_EQ(dp.getNetwork()->getNode(firstId), generated);
+      EXPECT_EQ(fixture.checker()->cellName(generated), nameBase + "0");
+      EXPECT_EQ(generated->getLeft(), DbuX{12});
+    }
+    const auto* added = dp.getGrid()->gridPixel(GridX{10}, GridY{2})->cell;
+    ASSERT_NE(added, nullptr);
+    EXPECT_EQ(fixture.checker()->cellName(added), nameBase + "1");
+  }
+}
+
+TEST(DePlaceResizeMove, CommitIndependentRepairsFromOnePlacement)
+{
+  ResizeMoveFixture fixture;
+  auto& dp = fixture.dp();
+  std::vector<CellChangeRecord> changes;
+  ASSERT_TRUE(dp.isLegal(fixture.target()->getDbInst(), LibCellID(0, 16), changes));
+  ASSERT_TRUE(dp.isLegal(eUNL::LeafCellID(0, 100), LibCellID(0, 1), changes));
+  const auto names = fillerAddNames(changes);
+  ASSERT_EQ(names.size(), 2u);
+  EXPECT_NE(names[0], names[1]);
+  ASSERT_TRUE(dp.commit(changes));
+  EXPECT_EQ(dp.getNetwork()->getFillerSerial(), 2u);
+  fixture.expectConsistent();
 }
 
 struct FinalCandidateChecker : DRCChecker
@@ -1060,9 +1145,8 @@ TEST(DePlaceResizeMove, RefillInsideTargetPaddingIsRejectedBeforePublishingChang
   }
 }
 
-TEST(DePlaceResizeMove, ConcurrentProbesKeepFinalTransactionsRequestLocal)
+void checkConcurrentResizeRound(ResizeMoveFixture& fixture, int round)
 {
-  ResizeMoveFixture fixture;
   const auto before = fixture.snapshot();
   const auto id = fixture.target()->getDbInst();
   auto destination = fixture.area(10, 2, 4);
@@ -1105,16 +1189,27 @@ TEST(DePlaceResizeMove, ConcurrentProbesKeepFinalTransactionsRequestLocal)
     const auto& reference = changes[index % 2];
     ASSERT_EQ(changes[index].size(), reference.size());
     for (size_t record = 0; record < reference.size(); ++record) {
-      const auto& actual = changes[index][record];
-      const auto& expected = reference[record];
-      EXPECT_EQ(actual.op_, expected.op_);
-      EXPECT_EQ(actual.cell_data_, expected.cell_data_);
-      EXPECT_EQ(actual.x_, expected.x_);
-      EXPECT_EQ(actual.y_, expected.y_);
-      EXPECT_EQ(actual.orig_lib_cell_, expected.orig_lib_cell_);
-      EXPECT_EQ(actual.new_lib_cell_, expected.new_lib_cell_);
-      EXPECT_EQ(actual.orientation_, expected.orientation_);
+      expectSameRecord(changes[index][record], reference[record]);
     }
+  }
+  const auto names = fillerAddNames(changes[0]);
+  ASSERT_EQ(names.size(), 1u);
+  EXPECT_TRUE(names.front().ends_with("_F" + std::to_string(round)));
+  ASSERT_TRUE(fixture.dp().commit(changes[0]));
+  fixture.expectConsistent();
+}
+
+TEST(DePlaceResizeMove, ConcurrentProbesKeepFinalTransactionsRequestLocal)
+{
+  ResizeMoveFixture fixture;
+  for (int round = 0; round < 3; ++round) {
+    SCOPED_TRACE(round);
+    ASSERT_NO_FATAL_FAILURE(checkConcurrentResizeRound(fixture, round));
+    std::vector<CellChangeRecord> grow;
+    ASSERT_TRUE(fixture.dp().isLegal(fixture.target()->getDbInst(), LibCellID(0, 1), grow));
+    ASSERT_TRUE(fillerAddNames(grow).empty());
+    ASSERT_TRUE(fixture.dp().commit(grow));
+    fixture.expectConsistent();
   }
 }
 
@@ -1222,8 +1317,10 @@ TEST_P(SingleHeightFillerRemovalTest, TwoRowStandardCellUsesFourSingleRowFillers
   ASSERT_EQ(outcome.changes.size(), 4u);
   std::set<std::pair<int, int>> released{{2, 4}, {2, 5}, {3, 4}, {3, 5}};
   std::set<int> orientations;
+  int serial = 0;
   for (const auto& change : outcome.changes) {
     ASSERT_EQ(change.op_, OpType::Add);
+    EXPECT_TRUE(std::get<std::string>(change.cell_data_).ends_with("_F" + std::to_string(serial++)));
     EXPECT_EQ(change.new_lib_cell_, filler.getLibCellId());
     const int x = change.x_.getStorage();
     const int row = change.y_.getStorage() / rowHeight;
@@ -1246,6 +1343,16 @@ TEST_P(SingleHeightFillerRemovalTest, TwoRowStandardCellUsesFourSingleRowFillers
   EXPECT_TRUE(checked.front().isLegal);
   EXPECT_EQ(snapshot(), before);
   EXPECT_EQ(dp.getNetwork()->getNode(oldId), old);
+
+  // Validate the whole range before applying anything, even with reordered Adds.
+  auto changes = request.overlayChanges;
+  changes.insert(changes.end(), outcome.changes.rbegin(), outcome.changes.rend());
+  auto invalid = changes;
+  std::get<std::string>(invalid.back().cell_data_).back() = '1';
+  EXPECT_FALSE(dp.commit(invalid));
+  EXPECT_EQ(snapshot(), before);
+  ASSERT_TRUE(dp.commit(changes));
+  EXPECT_EQ(dp.getNetwork()->getFillerSerial(), 4u);
 }
 
 INSTANTIATE_TEST_SUITE_P(PlacementUtilizations, SingleHeightFillerRemovalTest,

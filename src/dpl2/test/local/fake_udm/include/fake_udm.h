@@ -959,15 +959,38 @@ class PhysDesMgr
       PhysObjStatus status = PhysObjStatus::PLACED,
       const std::string& name = {})
   {
-    PhysCellData data;
-    data.valid = true;
+    next_cell_id_ = std::max(next_cell_id_, int64_t{id.getIndexValue()} + 1);
+    auto& data = cells_[id];
+    if (!data.valid) {
+      data.name.clear();
+      data.valid = true;
+    }
+    setCellName(id, name);
     data.master = master;
     data.status = status;
     data.origin = eUTL::Point2D(eUTL::UvDist(x), eUTL::UvDist(y));
     data.orient = orient;
-    data.name = name;
-    return cells_[id] = data;
+    return data;
   }
+
+  // Maintain the fake database's indexes on writes, including fixture edits.
+  void setCellName(LeafCellID id, const std::string& name)
+  {
+    auto& data = cells_.at(id);
+    unindexName(data);
+    data.name = name;
+    if (data.valid && !name.empty()) {
+      live_names_.insert(name);
+    }
+  }
+  void invalidateCell(LeafCellID id)
+  {
+    auto& data = cells_.at(id);
+    unindexName(data);
+    data.valid = false;
+  }
+  bool hasCellName(const std::string& name) const { return live_names_.find(name) != live_names_.end(); }
+  int64_t nextCellId() const { return next_cell_id_; }
   PhysBlockage& addBlockage(int64_t xl,
                             int64_t yl,
                             int64_t xh,
@@ -997,6 +1020,19 @@ class PhysDesMgr
   std::map<PhysPinID, PhysPin> pins_;
   std::deque<PhysBlockage> blockages_;
   std::deque<PhysGroup> groups_;
+
+ private:
+  void unindexName(const PhysCellData& data)
+  {
+    if (data.valid && !data.name.empty()) {
+      auto it = live_names_.find(data.name);
+      if (it != live_names_.end()) {
+        live_names_.erase(it);
+      }
+    }
+  }
+  std::unordered_multiset<std::string> live_names_;
+  int64_t next_cell_id_ = 0;
 };
 
 class PhysCellImpl
@@ -1210,11 +1246,7 @@ class NlEditor
   explicit NlEditor(Design* design) : design_(design)
   {
     if (design != nullptr) {
-      for (const auto& [id, cell] : design->getPhysDesMgr()->cells_) {
-        (void) cell;
-        next_cell_id_
-            = std::max(next_cell_id_, int64_t{id.getIndexValue()} + 1);
-      }
+      next_cell_id_ = design->getPhysDesMgr()->nextCellId();
     }
   }
   Design* getDesign() const { return design_; }
@@ -1288,7 +1320,7 @@ class UnlChange_removeCell
   void commit()
   {
     if (feasible()) {
-      design_.getPhysDesMgr()->cells_[cell_id_].valid = false;
+      design_.getPhysDesMgr()->invalidateCell(cell_id_);
     }
   }
 
@@ -1325,13 +1357,7 @@ class UnlChange_addCell
         || design_.getLibAcc().getLibCell(master_) == nullptr) {
       return false;
     }
-    for (const auto& [id, cell] : design_.getPhysDesMgr()->cells_) {
-      (void) id;
-      if (cell.valid && cell.name == name_) {
-        return false;
-      }
-    }
-    return true;
+    return !design_.getPhysDesMgr()->hasCellName(name_);
   }
 
   void commit()

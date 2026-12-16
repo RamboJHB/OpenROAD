@@ -167,12 +167,19 @@ it does not retile pre-existing forbidden pairs. Site/orientation checks
 precede Add ranking.
 
 Generated filler names append
-`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>_C<targetId>`
+`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>_C<targetId>_F<serial>`
 to the configured prefix, inserting one separator underscore only when the
 prefix does not already end in one. An empty or absent prefix uses
 `FILLER_REPAIR_` directly.
-Repair uses the target Node ID without scanning UDM names. Commit rejects
-collisions if the same name is still in use.
+Repair reads the Network's next filler serial once and adds each tile's
+zero-based index. Parallel probes on the same placement use the same serials.
+Commit validates the generated range per target before applying changes.
+Independent targets probed together can share a serial base because their
+target IDs distinguish the names. Recompute a stale plan after a competing
+commit. Each committed filler Add advances the
+counter once, including caller-named fillers. Deletes and moves never rewind
+it. Naming requires no UDM traversal. The counter starts at zero per Network
+and is not persisted across design reloads. UDM still checks name availability.
 DePlace findLeg uses `DPL_STD_<row>_<column>_M<LibCellID-index>` with
 collision suffixes. CellChangeRecord coordinates are core-relative DBU;
 filler commit converts them to absolute DB coordinates. The caller uses the
