@@ -10,7 +10,10 @@
 #include <infrastructure/network.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -452,6 +455,19 @@ class FillerRepairEngine::Impl final
                 bool blocking = false);
   const MasterInfo* masterInfo(MasterId id) const;
 
+  // Probes share one sequence for the engine lifetime. Never reuse a serial,
+  // even if a candidate is discarded or its filler is later deleted.
+  std::optional<std::uint64_t> nextFillerSerial() const
+  {
+    auto serial = filler_serial_.load(std::memory_order_relaxed);
+    while (serial != std::numeric_limits<std::uint64_t>::max()) {
+      if (filler_serial_.compare_exchange_weak(serial, serial + 1, std::memory_order_relaxed)) {
+        return serial + 1;
+      }
+    }
+    return std::nullopt;
+  }
+
   // A thin, request-owned adapter. Only queried nodes/rows are materialized,
   // keeping planner references stable without retaining a placement revision.
   // Grid/Network must remain unchanged until this repair call returns.
@@ -543,6 +559,7 @@ class FillerRepairEngine::Impl final
   FillerCandidateCatalog candidate_catalog_;
   RepairConfig repair_config_;
   DebugLog log_;
+  mutable std::atomic<std::uint64_t> filler_serial_{0};
   bool setup_ok_ = true;
 };
 
@@ -1948,6 +1965,11 @@ RepairOutcome FillerRepairEngine::Impl::repair(
         }
         const MasterId chosen = options.front().masterId;
 
+        const auto serial = nextFillerSerial();
+        if (!serial) {
+          skip("FillerSerialExhausted", "no unique filler serial remains");
+          return result;
+        }
         const std::string name
             = cat(addedFillerNamePrefix,
                   tile.rowId,
@@ -1960,7 +1982,9 @@ RepairOutcome FillerRepairEngine::Impl::repair(
                   '_',
                   addIndex,
                   "_C",
-                  targetId);
+                  targetId,
+                  "_F",
+                  *serial);
         const eUTL::PhysOrientation orientation = options.front().orientation;
         CellChangeRecord addition{
             OpType::Add,

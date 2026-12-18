@@ -167,12 +167,14 @@ it does not retile pre-existing forbidden pairs. Site/orientation checks
 precede Add ranking.
 
 Generated filler names append
-`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>_C<targetId>`
+`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>_C<targetId>_F<serial>`
 to the configured prefix, inserting one separator underscore only when the
 prefix does not already end in one. An empty or absent prefix uses
 `FILLER_REPAIR_` directly.
-Repair uses the target Node ID without scanning UDM names. Commit rejects
-collisions if the same name is still in use.
+Each engine assigns a unique atomic serial to every candidate Add before checking it.
+Discarded probes consume serials and parallel probes can receive them in any order.
+Repair fails on serial exhaustion. The sequence starts at 1 for each new engine.
+Repair does not scan UDM, so the guarantee excludes pre-existing names and other engines.
 DePlace findLeg uses `DPL_STD_<row>_<column>_M<LibCellID-index>` with
 collision suffixes. CellChangeRecord coordinates are core-relative DBU;
 filler commit converts them to absolute DB coordinates. The caller uses the

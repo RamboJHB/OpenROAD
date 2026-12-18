@@ -308,6 +308,18 @@ void expectSameRecord(const CellChangeRecord& actual, const CellChangeRecord& ex
                       expected.orig_lib_cell_, expected.new_lib_cell_, expected.orientation_));
 }
 
+void expectEquivalentProbe(CellChangeRecord actual, const CellChangeRecord& expected)
+{
+  if (actual.op_ == OpType::Add && expected.op_ == OpType::Add) {
+    auto& name = std::get<std::string>(actual.cell_data_);
+    const auto& other = std::get<std::string>(expected.cell_data_);
+    EXPECT_NE(name, other);
+    EXPECT_EQ(name.substr(0, name.rfind("_F")), other.substr(0, other.rfind("_F")));
+    name = other;  // Only the serial can differ between independent probes.
+  }
+  expectSameRecord(actual, expected);
+}
+
 TEST(DePlaceResizeMove, OriginalPositionSupportsSizeDownAndSizeUp)
 {
   for (const int master : {16, 9}) {
@@ -331,6 +343,54 @@ TEST(DePlaceResizeMove, OriginalPositionSupportsSizeDownAndSizeUp)
     ASSERT_TRUE(fixture.dp().commit(changes));
     EXPECT_EQ(fixture.target(), original);
     fixture.expectConsistent();
+  }
+}
+
+TEST(DePlaceResizeMove, RepeatedResizeCommitsKeepMovedFillerNamesUnique)
+{
+  ResizeMoveFixture fixture;
+  auto& dp = fixture.dp();
+  const auto id = fixture.target()->getDbInst();
+  const auto base = "RESIZE_FILL_FILLER_REPAIR_2_10_W2_H1_0_C" + std::to_string(fixture.target()->getId()) + "_F";
+  const auto at = [&](int x) { return dp.getGrid()->gridPixel(GridX{x}, GridY{2})->cell; };
+  const auto move = [](const Node* node, int x) {
+    const auto master = node->getMaster()->getDbMaster();
+    return CellChangeRecord{OpType::Replace, node->getDbInst(), UvDist(x), UvDist(node->getBottom().v),
+                            master, master, node->getOrient()};
+  };
+  std::set<std::string> history;
+  for (int round = 0; round < 64; ++round) {
+    SCOPED_TRACE(round);
+    std::vector<CellChangeRecord> shrink, grow;
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 16), shrink));
+    const auto add = std::find_if(shrink.begin(), shrink.end(), [](const auto& change) {
+      return change.op_ == OpType::Add;
+    });
+    ASSERT_NE(add, shrink.end());
+    const auto& name = std::get<std::string>(add->cell_data_);
+    ASSERT_TRUE(name.starts_with(base)) << name;
+    ASSERT_GT(name.size(), base.size());
+    ASSERT_EQ(name.find_first_not_of("0123456789", base.size()), std::string::npos);
+    ASSERT_TRUE(history.insert(name).second) << name;
+    ASSERT_TRUE(dp.commit(shrink));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+
+    // Keep this filler live at x=12 while the next shrink reopens the same gap at x=10.
+    const Node* added = at(10);
+    const Node* previous = at(12);
+    ASSERT_NE(added, nullptr);
+    ASSERT_NE(previous, nullptr);
+    ASSERT_TRUE(added->isFiller() && previous->isFiller());
+    ASSERT_EQ(fixture.checker()->cellName(added), name);
+    const auto previousId = previous->getDbInst();
+    ASSERT_TRUE(dp.commit({move(added, 12), move(previous, 10)}));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+    ASSERT_TRUE(dp.isLegal(id, LibCellID(0, 1), grow));
+    ASSERT_TRUE(dp.commit(grow));
+    ASSERT_NO_FATAL_FAILURE(fixture.expectConsistent());
+    ASSERT_EQ(dp.getNetwork()->getNode(previousId), nullptr);
+    ASSERT_EQ(at(12), added);
+    ASSERT_EQ(fixture.checker()->cellName(added), name);
   }
 }
 
@@ -594,8 +654,9 @@ TEST(DePlaceResizeMove, FindLegByIdResizesAtOriginAndPreservesCallerPrefix)
     ASSERT_EQ(fixture.dp().findLeg(original, nullptr, 0, LibCellID(0, scenario.master), legacy),
               std::make_pair(8, 2 * frt::kRowHeight));
     ASSERT_EQ(legacy.size(), changes.size());
-    for (size_t index = 0; index < changes.size(); ++index) {
-      expectSameRecord(legacy[index], changes[index]);
+    expectSameRecord(legacy.front(), prefix);
+    for (size_t index = 1; index < changes.size(); ++index) {
+      expectEquivalentProbe(legacy[index], changes[index]);
     }
     EXPECT_EQ(fixture.snapshot(), before);
     ASSERT_TRUE(fixture.dp().commit(transaction));
@@ -1090,32 +1151,33 @@ TEST(DePlaceResizeMove, ConcurrentProbesKeepFinalTransactionsRequestLocal)
     worker.join();
   }
   EXPECT_EQ(fixture.snapshot(), before);
+  std::set<std::string> names;
   for (size_t index = 0; index < workers.size(); ++index) {
     SCOPED_TRACE(index);
     ASSERT_TRUE(accepted[index]);
     fixture.expectNormalized(changes[index], index % 2 == 0 ? 16 : 1,
                               index % 2 == 0 ? 8 : 10, 2);
-    if (index >= 2) {
-      EXPECT_EQ(orientations[index], PhysOrientationE::MX);
-      const auto target = std::find_if(changes[index].begin(), changes[index].end(),
-          [&](const auto& record) { return record.cell_data_ == CellData{id}; });
-      ASSERT_NE(target, changes[index].end());
-      EXPECT_EQ(target->orientation_, orientations[index]);
+    for (const auto& change : changes[index]) {
+      if (change.op_ == OpType::Add) {
+        const auto& name = std::get<std::string>(change.cell_data_);
+        EXPECT_TRUE(names.insert(name).second) << name;
+      }
     }
+    if (index < 2) {
+      continue;
+    }
+    EXPECT_EQ(orientations[index], PhysOrientationE::MX);
+    const auto target = std::find_if(changes[index].begin(), changes[index].end(),
+        [&](const auto& record) { return record.cell_data_ == CellData{id}; });
+    ASSERT_NE(target, changes[index].end());
+    EXPECT_EQ(target->orientation_, orientations[index]);
     const auto& reference = changes[index % 2];
     ASSERT_EQ(changes[index].size(), reference.size());
     for (size_t record = 0; record < reference.size(); ++record) {
-      const auto& actual = changes[index][record];
-      const auto& expected = reference[record];
-      EXPECT_EQ(actual.op_, expected.op_);
-      EXPECT_EQ(actual.cell_data_, expected.cell_data_);
-      EXPECT_EQ(actual.x_, expected.x_);
-      EXPECT_EQ(actual.y_, expected.y_);
-      EXPECT_EQ(actual.orig_lib_cell_, expected.orig_lib_cell_);
-      EXPECT_EQ(actual.new_lib_cell_, expected.new_lib_cell_);
-      EXPECT_EQ(actual.orientation_, expected.orientation_);
+      expectEquivalentProbe(changes[index][record], reference[record]);
     }
   }
+  EXPECT_GE(names.size(), workers.size());
 }
 
 class SingleHeightFillerRemovalTest : public ::testing::TestWithParam<int>

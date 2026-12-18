@@ -930,8 +930,8 @@ TEST(TestFillerRepairCommand, CommitsTargetOverlaysAndFillersThenRunsAgain)
   auto* placementOnly = validator.get();
   f.dp->getPlacementDRC()->addChecker(DRCCheckerType::EdgeSpacing, std::move(validator));
 
-  // Force commit to reject only after the command creates its std UDM cell:
-  // FR sees Network names, while filler Add feasibility also sees UDM-only cells.
+  // A separate engine predicts the command's first Add without consuming its
+  // serial. Seed a UDM-only collision to exercise cleanup of the new std cell.
   {
     const auto before = f.snapshot();
     const auto cellCount = f.design->desMgr()->cells_.size();
@@ -942,7 +942,8 @@ TEST(TestFillerRepairCommand, CommitsTargetOverlaysAndFillersThenRunsAgain)
     target.setPlaced(false);
     std::vector<CellChangeRecord> overlays{f.remove(103)};
     std::vector<CellChangeRecord> changes;
-    ASSERT_TRUE(f.checker()->check(
+    ipl::ImplantLayerChecker probe(f.dp->getGrid(), f.design->design(), f.dp->getNetwork());
+    ASSERT_TRUE(probe.check(
         &target, GridX{18}, GridY{0}, target.getOrient(), changes, overlays));
     const auto gap = std::find_if(changes.begin(), changes.end(), [](const auto& change) {
       return change.op_ == OpType::Add;

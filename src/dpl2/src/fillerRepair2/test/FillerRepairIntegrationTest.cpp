@@ -991,7 +991,7 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_EQ(addition.op_, OpType::Add);
   const std::string* name = std::get_if<std::string>(&addition.cell_data_);
   ASSERT_NE(name, nullptr);
-  EXPECT_EQ(*name, "UNIT_PREFIX_FILLER_REPAIR_1_4_W10_H1_0_C" + std::to_string(wideFiller->getId()));
+  EXPECT_EQ(*name, "UNIT_PREFIX_FILLER_REPAIR_1_4_W10_H1_0_C" + std::to_string(wideFiller->getId()) + "_F1");
   expectRepairLog(repairLog, {"REPAIR SUCCESS", "Caller Delete overlay #1", "DELETE (caller input)",
                               "Returned repair change #1", "ADD", *name, "new master id",
                               "new master name", "new site width", "new orientation"});
@@ -1271,6 +1271,49 @@ TEST_P(FillerRepairIntegrationTest,
     expectRemovalTiling(outcome, request, *old, checker);
     EXPECT_EQ(placementSnapshot(grid, network), before);
     EXPECT_EQ(network.getNode(old->getDbInst()), old);
+  }
+}
+
+TEST(FillerRepairConcurrencyTest, RepeatedRemovalProbesGiveEveryAddAUniqueSerial)
+{
+  ImplantLayerCheckerHelper helper;
+  initializeFixture(helper, removalInput(kDefaultUtilization, 2, 2), kDefaultUtilization);
+  ImplantLayerChecker checker(helper.getGrid(), nullptr, helper.getNetwork());
+  helper.initChecker(checker);
+  const fillerRepair::FillerRepairEngine engine(checker);
+  const Node* old = helper.getNetwork()->getNode(nodeId(2, 4));
+  ASSERT_NE(old, nullptr);
+  const CheckRequest request{nullptr, GridX{4}, GridY{2}, old->getOrient(), {deleteRecord(*old)}};
+
+  // All workers repair the same two sites without committing any of the results.
+  constexpr size_t kWorkers = 8;
+  std::array<std::thread, kWorkers> workers;
+  std::array<std::array<fillerRepair::RepairOutcome, 32>, kWorkers> results;
+  for (size_t i = 0; i < workers.size(); ++i) {
+    workers[i] = std::thread([&, i] {
+      for (auto& result : results[i]) {
+        result = engine.repair(request);
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  std::set<std::string> serials;
+  for (const auto& batch : results) {
+    for (const auto& result : batch) {
+      ASSERT_TRUE(result.hasSolution);
+      ASSERT_EQ(result.changes.size(), 2u);
+      for (const auto& change : result.changes) {
+        ASSERT_EQ(change.op_, OpType::Add);
+        const auto& name = std::get<std::string>(change.cell_data_);
+        const auto suffix = name.rfind("_F");
+        ASSERT_NE(suffix, std::string::npos);
+        ASSERT_LT(suffix + 2, name.size());
+        EXPECT_EQ(name.find_first_not_of("0123456789", suffix + 2), std::string::npos);
+        ASSERT_TRUE(serials.insert(name.substr(suffix + 2)).second) << name;
+      }
+    }
   }
 }
 
@@ -1886,7 +1929,7 @@ TEST_P(FillerRepairIntegrationTest, RetilingCanChangeTheSeedAddMasterInPlace)
   EXPECT_EQ(addition.orientation_, PhysOrientationE::MX);
   const auto* name = std::get_if<std::string>(&addition.cell_data_);
   ASSERT_NE(name, nullptr);
-  EXPECT_EQ(*name, "FILLER_REPAIR_1_3_W10_H1_0_C" + std::to_string(removed->getId()));
+  EXPECT_EQ(*name, "FILLER_REPAIR_1_3_W10_H1_0_C" + std::to_string(removed->getId()) + "_F1");
   const auto checked
       = checker.checkPlaceWithOverlays(
           request, fullGuard, {candidateChanges(result.changes)});

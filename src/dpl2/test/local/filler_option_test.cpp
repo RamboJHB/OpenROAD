@@ -506,7 +506,7 @@ TEST(FillerRetileCommit, GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames)
   const std::string originalName
       = std::get<std::string>(firstAdd->cell_data_);
   const std::string namePrefix = "ECOFILLER_FILLER_REPAIR_2_10_W5_H1_0_C";
-  EXPECT_EQ(originalName, namePrefix + std::to_string(f.dp->getNetwork()->getNode(f.fillerIds[0])->getId()));
+  EXPECT_EQ(originalName, namePrefix + std::to_string(f.dp->getNetwork()->getNode(f.fillerIds[0])->getId()) + "_F1");
   ASSERT_TRUE(commitRepair(first, "FIRST_TARGET"));
 
   auto* grid = f.dp->getGrid();
@@ -532,14 +532,15 @@ TEST(FillerRetileCommit, GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames)
   });
   ASSERT_NE(secondAdd, second.changes.end());
   const auto& secondName = std::get<std::string>(secondAdd->cell_data_);
-  EXPECT_EQ(secondName, namePrefix + std::to_string(reopened->getId()));
+  const auto base = namePrefix + std::to_string(reopened->getId()) + "_F";
+  EXPECT_EQ(secondName, base + "2");
   EXPECT_NE(secondName, originalName);
 
-  // Only commit checks for a live name collision.
+  // Repair never scans UDM for names, even when an unrelated instance has the next name.
   const Node* other = grid->gridPixel(GridX{25}, GridY{2})->cell;
   auto& otherName = f.db.desMgr().cells_.at(other->getDbInst()).name;
   const auto savedName = otherName;
-  otherName = secondName;
+  otherName = base + "3";
   const auto repeated = f.repair(0, 11, 2);
   otherName = savedName;
   ASSERT_TRUE(repeated.hasSolution);
@@ -548,7 +549,8 @@ TEST(FillerRetileCommit, GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames)
     return change.op_ == OpType::Add;
   });
   ASSERT_NE(repeatedAdd, repeated.changes.end());
-  EXPECT_EQ(repeatedAdd->cell_data_, secondAdd->cell_data_);
+  EXPECT_EQ(std::get<std::string>(repeatedAdd->cell_data_), base + "3");
+  EXPECT_NE(repeatedAdd->cell_data_, secondAdd->cell_data_);
   ASSERT_TRUE(commitRepair(second, "SECOND_TARGET"));
   EXPECT_NE(grid->gridPixel(GridX{10}, GridY{2})->cell, generated);
   EXPECT_EQ(grid->gridPixel(GridX{20}, GridY{2})->cell, generated);
