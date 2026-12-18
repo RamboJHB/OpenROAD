@@ -8,7 +8,6 @@
 #include <dpl2/DePlace.h>
 
 #include <algorithm>
-#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -30,7 +29,6 @@ class Network
   // UDM import, also used after committing a filler Add.
   void addNode(LeafCellID cellId, const PhysDesMgr* desMgr);
   void addFillerNode(LeafCellID cellId, const PhysDesMgr* desMgr);
-  std::uint64_t getFillerSerial() const { return filler_serial_; }
   Node* addNode(LibCellID lcId, DbuX x, DbuY y, const eUNL::Design* design);
   void deleteNode(Node* cell);
   Node* getNode(LeafCellID cellId);
@@ -116,8 +114,6 @@ class Network
   // Network::deleteNode().
   int next_node_id_ = 0;
   int next_master_id_ = 0;
-  // Read by concurrent probes. Only serialized filler commits advance it.
-  std::uint64_t filler_serial_ = 0;
 
   // Maps the db identifier (LeafCellID/LibCellID) to the stable id.
   std::unordered_map<LeafCellID, int> inst_to_node_idx_;

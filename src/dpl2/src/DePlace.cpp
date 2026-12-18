@@ -10,40 +10,12 @@
 #include <tbb/task_arena.h>
 
 #include <cstdio>
-#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
-#include <string_view>
 
 namespace dpl2 {
-
-namespace {
-// Only FR names carry a serial. Caller-named fillers may use a similar prefix.
-bool repairNameFields(std::string_view name, std::string_view& target, std::string_view& serial)
-{
-  constexpr std::string_view marker = "FILLER_REPAIR_";
-  const auto pos = name.rfind(marker);
-  if (pos == name.npos || (pos != 0 && name[pos - 1] != '_')) {
-    return false;
-  }
-  name.remove_prefix(pos + marker.size());
-  // row_col_Wwidth_Hheight_index_Ctarget_Fserial
-  for (std::string_view separator : {"_", "_W", "_H", "_", "_C", "_F"}) {
-    const auto end = name.find_first_not_of("0123456789");
-    if (end == 0 || end == name.npos || name.substr(end, separator.size()) != separator) {
-      return false;
-    }
-    if (separator == "_F") {
-      target = name.substr(0, end);
-    }
-    name.remove_prefix(end + separator.size());
-  }
-  serial = name;
-  return !serial.empty() && serial.find_first_not_of("0123456789") == serial.npos;
-}
-}  // namespace
 
 DePlace::DePlace(PhysDesMgr* desMgr)
     : desMgr_(desMgr),
@@ -292,8 +264,6 @@ bool DePlace::commit(const std::vector<CellChangeRecord>& ccRecords)
   pending.reserve(ccRecords.size());
   std::set<Node*> removedOccupants;
   std::set<std::string> addedNames;
-  std::map<std::string_view, std::set<std::string_view>> repairSerials;
-  std::size_t fillerAdds = 0;
   for (const auto& record : ccRecords) {
     Pending entry;
     entry.record = &record;
@@ -394,11 +364,6 @@ bool DePlace::commit(const std::vector<CellChangeRecord>& ccRecords)
         }
         entry.proposed.setDbInst(found->second);
       } else {
-        ++fillerAdds;
-        std::string_view target, suffix;
-        if (repairNameFields(*name, target, suffix) && !repairSerials[target].insert(suffix).second) {
-          return false;
-        }
         entry.add = std::make_unique<eUNL::UnlChange_addCell>(
             &editor,
             *design_,
@@ -437,20 +402,6 @@ bool DePlace::commit(const std::vector<CellChangeRecord>& ccRecords)
       }
     }
     pending.push_back(std::move(entry));
-  }
-
-  // Independent targets probed on one placement share a serial base. Verify
-  // each target's range before mutation, regardless of record order.
-  const auto serial = network_->getFillerSerial();
-  if (fillerAdds > std::numeric_limits<std::uint64_t>::max() - serial) {
-    return false;
-  }
-  for (const auto& [target, suffixes] : repairSerials) {
-    for (std::size_t i = 0; i < suffixes.size(); ++i) {
-      if (suffixes.count(std::to_string(serial + i)) == 0) {
-        return false;
-      }
-    }
   }
 
   // Check final footprints together, ignoring only the old instances in this
@@ -549,7 +500,7 @@ bool DePlace::commit(const std::vector<CellChangeRecord>& ccRecords)
       network_->deleteNode(entry.old);
     } else if (entry.add != nullptr) {
       entry.add->commit();
-      network_->addFillerNode(entry.add->getCellId(), desMgr_);
+      network_->addNode(entry.add->getCellId(), desMgr_);
       grid_->paintPixel(network_->getNode(entry.add->getCellId()));
     } else {
       entry.swap->commit();

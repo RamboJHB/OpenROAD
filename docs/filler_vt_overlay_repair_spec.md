@@ -78,10 +78,8 @@ and engine output is the complete filler transaction: unique real filler
 `Delete`, final `Add`, and surrounding `Replace` records. It never contains the
 old standard-cell Delete or the new target operation. Existing filler Replaces preserve width, height,
 origin, and orientation. Added fillers carry request-local names that honor the
-configured prefix and end in `_C<targetId>_F<serial>`. The serial is the
-Network's next filler serial plus the Add index. Probes only read it.
-Commit rejects stale serials before mutation and advances the counter once
-per committed filler Add. Failure returns no
+configured prefix and end in `_C<targetId>` using the target Node ID.
+Commit checks for name collisions and assigns IDs. Failure returns no
 solution and no partial changes. Setup and
 skipped-request reasons use the `[fr]` log. There is no separate engine init,
 bind, update, precheck, adapter, or numeric-request API.

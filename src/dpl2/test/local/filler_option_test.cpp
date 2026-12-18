@@ -506,7 +506,7 @@ TEST(FillerRetileCommit, GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames)
   const std::string originalName
       = std::get<std::string>(firstAdd->cell_data_);
   const std::string namePrefix = "ECOFILLER_FILLER_REPAIR_2_10_W5_H1_0_C";
-  EXPECT_EQ(originalName, namePrefix + std::to_string(f.dp->getNetwork()->getNode(f.fillerIds[0])->getId()) + "_F0");
+  EXPECT_EQ(originalName, namePrefix + std::to_string(f.dp->getNetwork()->getNode(f.fillerIds[0])->getId()));
   ASSERT_TRUE(commitRepair(first, "FIRST_TARGET"));
 
   auto* grid = f.dp->getGrid();
@@ -532,15 +532,16 @@ TEST(FillerRetileCommit, GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames)
   });
   ASSERT_NE(secondAdd, second.changes.end());
   const auto& secondName = std::get<std::string>(secondAdd->cell_data_);
-  EXPECT_EQ(secondName, namePrefix + std::to_string(reopened->getId()) + "_F2");
+  EXPECT_EQ(secondName, namePrefix + std::to_string(reopened->getId()));
   EXPECT_NE(secondName, originalName);
 
   // Only commit checks for a live name collision.
   const Node* other = grid->gridPixel(GridX{25}, GridY{2})->cell;
-  const auto savedName = f.db.desMgr().cells_.at(other->getDbInst()).name;
-  f.db.desMgr().setCellName(other->getDbInst(), secondName);
+  auto& otherName = f.db.desMgr().cells_.at(other->getDbInst()).name;
+  const auto savedName = otherName;
+  otherName = secondName;
   const auto repeated = f.repair(0, 11, 2);
-  f.db.desMgr().setCellName(other->getDbInst(), savedName);
+  otherName = savedName;
   ASSERT_TRUE(repeated.hasSolution);
   ASSERT_EQ(repeated.changes.size(), 2u);
   const auto repeatedAdd = std::find_if(repeated.changes.begin(), repeated.changes.end(), [](const auto& change) {

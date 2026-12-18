@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <iterator>
-#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -1930,13 +1929,9 @@ RepairOutcome FillerRepairEngine::Impl::repair(
       return result;
     }
 
-    const auto fillerSerial = network_->getFillerSerial();
     bool searchTruncated = tilings.truncated;
     for (const std::vector<internal::TiledFiller>& tiling :
          tilings.solutions) {
-      if (tiling.size() > std::numeric_limits<std::uint64_t>::max() - fillerSerial) {
-        continue;
-      }
       std::vector<LayoutAddition> additions;
       bool usable = true;
       int addIndex = 0;
@@ -1965,9 +1960,7 @@ RepairOutcome FillerRepairEngine::Impl::repair(
                   '_',
                   addIndex,
                   "_C",
-                  targetId,
-                  "_F",
-                  fillerSerial + addIndex);
+                  targetId);
         const eUTL::PhysOrientation orientation = options.front().orientation;
         CellChangeRecord addition{
             OpType::Add,

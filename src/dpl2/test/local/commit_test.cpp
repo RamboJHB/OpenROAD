@@ -60,12 +60,13 @@ struct Fixture
       }
     }
     for (auto& [id, cell] : design->desMgr()->cells_) {
-      design->desMgr()->setCellName(id, "I" + std::to_string(id.getIndexValue()));
+      cell.name = "I" + std::to_string(id.getIndexValue());
       cell.origin = eUTL::Point2D(cell.origin.getX(),
                                   cell.origin.getY() + eUTL::UvDist(20));
     }
     if (singleton) {
-      design->desMgr()->setCellName(eUNL::LeafCellID(0, 100), "FR_TARGET_103");
+      design->desMgr()->cells_.at(eUNL::LeafCellID(0, 100)).name
+          = "FR_TARGET_103";
     }
     for (auto& row : design->desMgr()->rows_) {
       row.origin_ = eUTL::Point2D(row.origin_.getX(),
@@ -544,7 +545,7 @@ TEST(DePlaceCommit, FindLegNamesAvoidLiveAndPendingAddsAndRemainDeterministic)
   });
   ASSERT_NE(target, first.end());
   const auto baseName = std::get<std::string>(target->cell_data_);
-  f.design->desMgr()->setCellName(eUNL::LeafCellID(0, 100), baseName);
+  f.design->desMgr()->cells_.at(eUNL::LeafCellID(0, 100)).name = baseName;
   const auto sentinel = f.add(baseName + "_1", 18, 0, 0);
   std::vector<CellChangeRecord> changes{sentinel};
   const auto before = f.snapshot();
@@ -565,7 +566,7 @@ TEST(DePlaceCommit, FindLegMergesMultipleDeletesAndReusesTheCommittedGap)
   for (int id : {8, 18}) {
     const_cast<eLIB::PhysLibCell&>(lib.getPhysLibCell(id)).symmetry_ = 3;
   }
-  ASSERT_TRUE(f.dp->commit({f.remove(142), f.add("FILLER_REPAIR_NOTE_C0_F99", 3, 12, 4 * frt::kRowHeight),
+  ASSERT_TRUE(f.dp->commit({f.remove(142), f.add("F0", 3, 12, 4 * frt::kRowHeight),
       f.add("F1", 3, 14, 4 * frt::kRowHeight), f.add("F2", 3, 16, 4 * frt::kRowHeight)}));
   const auto pinId = eUNL::PinID(0, 900);
   f.design->desMgr()->addPin(eUNL::PhysPinID(pinId), 29, 20 + 4 * frt::kRowHeight);
@@ -586,7 +587,6 @@ TEST(DePlaceCommit, FindLegMergesMultipleDeletesAndReusesTheCommittedGap)
   }
   EXPECT_EQ(deleted.size(), 3u);
   ASSERT_NE(gap, nullptr);
-  EXPECT_TRUE(std::get<std::string>(gap->cell_data_).ends_with("_F3"));
   const int gapX = gap->x_.getStorage();
   const int gapY = gap->y_.getStorage();
   auto* checker = f.checker();
@@ -608,7 +608,6 @@ TEST(DePlaceCommit, FindLegMergesMultipleDeletesAndReusesTheCommittedGap)
   ASSERT_TRUE(f.dp->commit(changes));
   EXPECT_EQ(f.checker(), checker);
   EXPECT_EQ(f.dp->getNetwork()->getNode(gapId), nullptr);
-  EXPECT_EQ(f.dp->getNetwork()->getFillerSerial(), 4u);
   f.consistent();
 }
 
@@ -932,7 +931,7 @@ TEST(TestFillerRepairCommand, CommitsTargetOverlaysAndFillersThenRunsAgain)
   f.dp->getPlacementDRC()->addChecker(DRCCheckerType::EdgeSpacing, std::move(validator));
 
   // Force commit to reject only after the command creates its std UDM cell:
-  // FR only reads the serial. Filler Add feasibility checks UDM-only names.
+  // FR sees Network names, while filler Add feasibility also sees UDM-only cells.
   {
     const auto before = f.snapshot();
     const auto cellCount = f.design->desMgr()->cells_.size();
@@ -970,7 +969,6 @@ TEST(TestFillerRepairCommand, CommitsTargetOverlaysAndFillersThenRunsAgain)
     // Remove the deliberate collision and cleaned-up tombstone from the fixture;
     // the full snapshot must still match every original UDM, Network and Grid entry.
     cells.erase(created);
-    f.design->desMgr()->invalidateCell(collisionId);
     cells.erase(collisionId);
     EXPECT_EQ(f.snapshot(), before);
     f.consistent();
@@ -1237,7 +1235,7 @@ TEST(GridRuntimeGeometry, StdPixelsAndBoundaryFollowNodeAfterUdmBecomesStale)
   node->setOrient(eUTL::PhysOrientationE::R0);
   f.dp->setPadding(node->getDbInst(), 1, 2);
   // Neither placement nor validity of the retained std PhysCell is authority.
-  f.design->desMgr()->invalidateCell(node->getDbInst());
+  f.design->desMgr()->cells_.at(node->getDbInst()).valid = false;
 
   std::set<Pixel*> body;
   std::set<Pixel*> padding;
@@ -1286,7 +1284,7 @@ TEST(GridRuntimeGeometry, LibraryOverlapRectUsesLiveNodeOriginExactlyOnce)
   node->setLeft(DbuX{12});
   node->setBottom(DbuY{frt::kRowHeight});
   node->setOrient(eUTL::PhysOrientationE::R0);
-  f.design->desMgr()->invalidateCell(node->getDbInst());
+  f.design->desMgr()->cells_.at(node->getDbInst()).valid = false;
 
   std::set<Pixel*> visited;
   grid.visitCellPixels(node, false, [&](Pixel* pixel, bool padded) {

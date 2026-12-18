@@ -377,7 +377,6 @@ void Network::addNode(LeafCellID cellId, const PhysDesMgr* desMgr)
 void Network::addFillerNode(LeafCellID cellId, const PhysDesMgr* desMgr)
 {
   addNode(cellId, desMgr);
-  ++filler_serial_;
 }
 
 Node* Network::addNode(LibCellID lcId, DbuX x, DbuY y, const eUNL::Design* design)
