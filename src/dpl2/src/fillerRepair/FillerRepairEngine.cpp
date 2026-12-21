@@ -1768,10 +1768,10 @@ RepairOutcome FillerRepairEngine::Impl::repair(
                         std::inserter(releasedSites, releasedSites.end()));
     exactCover = deletedSites == targetSites;
 
-    // D covers the destination and the old location, including removal.
-    // Every Delete and retiled Add lies in D. Never grow the edit box with
-    // the planner window or the checker's guard.
-    view.setEditBounds(grid_->getBoundingBox(deletedBounds));
+    // A move or resize must not enlarge the box around the original std cell.
+    // Only a new insertion has no old std cell and uses the displaced fillers.
+    const ::Rect origin = oldStdId >= 0 ? network_->getNode(oldStdId)->getBBox() : deletedBounds;
+    view.setEditBounds(grid_->getBoundingBox(origin));
     if (!view.allowsEdit(deletedBounds)) {
       skip("OutsideEditBounds", "Delete footprints extend outside the repair box");
       return result;

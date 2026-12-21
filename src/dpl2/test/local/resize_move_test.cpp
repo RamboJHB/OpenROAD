@@ -73,35 +73,28 @@ namespace frt = dpl2::fillerRepair::test;
 
 void expectRepairInsideBoundingBox(DePlace& dp, const Node& original, const std::vector<CellChangeRecord>& changes)
 {
-  // Only the original, destination and real Deletes define the request. Adds and swaps must fit its box.
-  Rect region = original.getBBox();
-  std::vector<Rect> footprints{region};
-  for (const auto& change : changes) {
-    if (change.op_ != OpType::Add) {
-      const Node* old = dp.getNetwork()->getNode(std::get<LeafCellID>(change.cell_data_));
-      ASSERT_NE(old, nullptr);
-      footprints.push_back(old->getBBox());
-      if (change.op_ == OpType::Delete) {
-        region = region.expand(old->getBBox());
-        continue;
-      }
-    }
-    const Master* master = dp.getNetwork()->getMaster(change.new_lib_cell_);
-    ASSERT_NE(master, nullptr);
-    const auto* physical = master->getPhysLibCell();
-    ASSERT_NE(physical, nullptr);
-    footprints.emplace_back(change.x_, change.y_, change.x_ + physical->getWidth(), change.y_ + physical->getHeight());
-    if (change.cell_data_ == CellData{original.getDbInst()}) {
-      region = region.expand(footprints.back());
-    }
-  }
-  const Rect box = dp.getBoundingBox(region);
-  for (const Rect& body : footprints) {
+  const Rect box = dp.getBoundingBox(original.getBBox());
+  const auto expectInside = [&](const Rect& body) {
     SCOPED_TRACE(body.toString() + " inside " + box.toString());
     EXPECT_GE(body.getXL(), box.getXL());
     EXPECT_GE(body.getYL(), box.getYL());
     EXPECT_LE(body.getXH(), box.getXH());
     EXPECT_LE(body.getYH(), box.getYH());
+  };
+  expectInside(original.getBBox());
+  for (const auto& change : changes) {
+    if (change.op_ != OpType::Add) {
+      const Node* old = dp.getNetwork()->getNode(std::get<LeafCellID>(change.cell_data_));
+      ASSERT_NE(old, nullptr);
+      expectInside(old->getBBox());
+    }
+    if (change.op_ != OpType::Delete) {
+      const Master* master = dp.getNetwork()->getMaster(change.new_lib_cell_);
+      ASSERT_NE(master, nullptr);
+      const auto* physical = master->getPhysLibCell();
+      ASSERT_NE(physical, nullptr);
+      expectInside(Rect(change.x_, change.y_, change.x_ + physical->getWidth(), change.y_ + physical->getHeight()));
+    }
   }
 }
 
@@ -928,6 +921,26 @@ TEST(DePlaceResizeMove, FindLegEntriesUseDbuUnitsAndExplicitOriginsOnNonUnitSite
     EXPECT_EQ(orientation, PhysOrientationE::R180);
     EXPECT_EQ(snapshot(), before);
   }
+}
+
+TEST(DePlaceResizeMove, DestinationFillerCannotExtendOriginalStdBounds)
+{
+  ResizeMoveFixture fixture;
+  auto& dp = fixture.dp();
+  const auto* old = dp.getNetwork()->getNode(LeafCellID(0, 100));
+  ASSERT_NE(old, nullptr);
+  ASSERT_EQ(dp.getBoundingBox(old->getBBox()).getYH(), UvDist(4 * frt::kRowHeight));
+  const auto before = fixture.snapshot();
+  // Both destinations contain an FL2. Only row 3 is inside the original row-0 cell's box.
+  auto inside = fixture.area(18, 3, 2);
+  auto outside = fixture.area(18, 4, 2);
+  std::vector<CellChangeRecord> changes;
+  ASSERT_TRUE(dp.isLegal(old->getDbInst(), LibCellID(0, 16), &inside, 4 * frt::kRowHeight, changes));
+  expectRepairInsideBoundingBox(dp, *old, changes);
+  changes.clear();
+  EXPECT_FALSE(dp.isLegal(old->getDbInst(), LibCellID(0, 16), &outside, 4 * frt::kRowHeight, changes));
+  EXPECT_TRUE(changes.empty());
+  EXPECT_EQ(fixture.snapshot(), before);
 }
 
 TEST(DePlaceResizeMove, CrossRowMoveUsesDestinationOrientationAndLiveChecker)

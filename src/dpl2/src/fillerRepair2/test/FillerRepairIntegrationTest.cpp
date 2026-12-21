@@ -700,24 +700,30 @@ TEST(FillerRepairEditLimit, OnlyFullyContainedFillersMaySwapButAllParticipateInD
 {
   constexpr RowId row = 2;
   constexpr ColId targetCol = 4;
-  // The third neighbor in row 0 spans [7,9), setting the box's right edge.
-  // The only HVT filler spans two rows and is flush, straddling or outside.
+  // The std cell grows from [4,5) to [4,6), consuming the unit filler at 5.
+  // Row 0 sets the original right edge at 9. Growing the box from [4,6)
+  // would incorrectly allow the two-row HVT filler at [8,10) to swap.
   for (const ColId col : {7, 8, 9}) {
     SCOPED_TRACE(col);
     auto data = input();
     data.rules = {{0, RuleSource::Spacing, 1, 5 * kSiteWidth}};
+    data.masters[1] = master(1, 1, false, 2 * kSiteWidth);
     data.masters[2] = master(2, 0, false, 2 * kSiteWidth);
     data.masters[3] = twoRowMaster(3, true, 2 * kSiteWidth);
     data.masters[4] = twoRowMaster(4, true, 2 * kSiteWidth, 1);
-    data.fillerSetting.fillerMasterIds = {3, 4};
     std::erase_if(data.placedInsts, [col](const PlacedInst& p) {
       return (p.rowId == 0 && p.colId == 8)
              || (p.rowId == row && p.colId == col + 1)
              || (p.rowId == row + 1 && (p.colId == col || p.colId == col + 1));
     });
     for (auto& placed : data.placedInsts) {
-      placed.isFiller = placed.rowId == row && placed.colId == col;
-      placed.masterId = placed.isFiller ? 4 : (placed.rowId == 0 && placed.colId == 7 ? 2 : 0);
+      placed.masterId = placed.rowId == 0 && placed.colId == 7 ? 2 : 0;
+      if (placed.rowId == row && placed.colId == targetCol + 1) {
+        placed.masterId = 5;
+      } else if (placed.rowId == row && placed.colId == col) {
+        placed.masterId = 4;
+      }
+      placed.isFiller = data.masters[placed.masterId].isFiller;
     }
     ImplantLayerCheckerHelper helper;
     initializeFixture(helper, data, kDefaultUtilization);
@@ -726,13 +732,17 @@ TEST(FillerRepairEditLimit, OnlyFullyContainedFillersMaySwapButAllParticipateInD
     ImplantLayerChecker checker(&grid, nullptr, &network);
     helper.initChecker(checker);
     const Node* old = network.getNode(nodeId(row, targetCol));
+    const Node* consumed = network.getNode(nodeId(row, targetCol + 1));
     const Node* filler = network.getNode(nodeId(row, col));
     ASSERT_NE(old, nullptr);
+    ASSERT_NE(consumed, nullptr);
     ASSERT_NE(filler, nullptr);
     ASSERT_EQ(grid.getBoundingBox(old->getBBox()).getXH(), UvDist(9 * kSiteWidth));
     Node target = *old;
     target.setMaster(network.getMaster(1));
-    const CheckRequest request{&target, GridX{targetCol}, GridY{row}, old->getOrient(), {deleteRecord(*old)}};
+    target.setWidth(DbuX{2 * kSiteWidth});
+    const auto removed = deleteRecord(*consumed);
+    const CheckRequest request{&target, GridX{targetCol}, GridY{row}, old->getOrient(), {removed, deleteRecord(*old)}};
     const auto before = placementSnapshot(grid, network);
     auto swap = deleteRecord(*filler);
     swap.op_ = OpType::Replace;
@@ -747,7 +757,7 @@ TEST(FillerRepairEditLimit, OnlyFullyContainedFillersMaySwapButAllParticipateInD
     const auto result = fillerRepair::FillerRepairEngine(checker).repair(request);
     if (col == 7) {
       EXPECT_TRUE(result.hasSolution);
-      EXPECT_TRUE(sameChanges(result.changes, {swap}));
+      EXPECT_TRUE(sameChanges(result.changes, {removed, swap}));
     } else {
       EXPECT_FALSE(result.hasSolution);
       EXPECT_TRUE(result.changes.empty());
