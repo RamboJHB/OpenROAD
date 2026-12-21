@@ -4,15 +4,15 @@ This file records the workflow rule for Codex work on this OpenROAD project.
 
 ## Source Of Truth
 
-All future Codex work for this project must use the GitHub branch as the primary workspace:
+Use the GitHub branch as the primary workspace. Filler repair development
+continues on [`claude/wizardly-carson-secahu`](https://github.com/RamboJHB/OpenROAD/tree/claude/wizardly-carson-secahu).
+The [original planning branch](https://github.com/RamboJHB/OpenROAD/tree/claude/filler-vt-overlay-repair-plan-2023)
+predates the current implementation.
 
-https://github.com/RamboJHB/OpenROAD/compare/2023-base...RamboJHB:OpenROAD:claude/filler-vt-overlay-repair-plan-2023
-
-The target branch is:
-
-```text
-claude/filler-vt-overlay-repair-plan-2023
-```
+For placement behavior and the engine-local name guarantee, see the
+[filler repair specification](filler_vt_overlay_repair_spec.md). For the
+migration file list, build instructions and checked revision, see the
+[handoff](../src/dpl2/HandOff.md).
 
 ## Required Workflow
 

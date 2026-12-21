@@ -1,58 +1,64 @@
 # fillerRepair handoff
 
-This document describes the current integration and migration work. The
-behavioral contract is in [the specification](../../docs/filler_vt_overlay_repair_spec.md).
-Use the current branch sources together; historical port tags and previous
-verification counts are available in Git history.
+Use this guide to port the engine and verify the resulting placement
+transactions. The [specification](../../docs/filler_vt_overlay_repair_spec.md)
+defines the checker and search contracts. The implementation and test results
+below refer to [21bf800f](https://github.com/RamboJHB/OpenROAD/commit/21bf800fbf1f5933fa3109fa4367f64dbee7add6).
 
-## Current implementation
+## Choosing an entry point
 
-- The checker accepts one temporary standard-cell `Node` through
-  `CheckRequest`. Request `x/y/orientation` override the temporary node's
-  stored placement.
-- `isLegal` supports master size up/down and movement, retaining the original
-  standard-cell ID and connections. It prepares removal/refill virtually,
-  then uses the shared `findLegAtOrigin` search. Buffer insertion replaces one or more intersecting
-  fillers; every target site must be covered by those selected fillers.
-- Same-footprint original-position probes retain the direct/swap fast path;
-  removal preparation is deferred until that path fails or the footprint changes.
-- Exact cover uses the filler-swap planner. Non-exact cover tiles exactly
-  `(old std sites + deleted filler sites) - target sites`, then checks the added fillers and
-  surrounding swaps through the real ImplantLayerChecker.
-- The engine/checker returns complete filler `Delete`/`Add`/`Replace` records.
-  FR owns cancellation/retiling of tentative preparation Adds and deduplication
-  of real Deletes/swaps. No Delete is emitted for an uncommitted Add. The old
-  std Delete is overlay-only. Failure returns no partial repair.
-- DePlace assembles complete transactions: `isLegal` and `findLeg(LeafCellID, ..., rtOrient)`
-  append a target `Replace`; `findLeg(PinID)` appends a named target `Add`.
-  Pass that result to `commit` once without appending the target or Deletes
-  again. For a std Add, first create its UDM instance using the returned name
-  and master; `commit` resolves that real ID and imports it into Network/Grid.
-- Probes do not mutate DB, Grid or Network. An existing output-vector prefix
-  is preserved but is not a placement overlay for later probes. Independently
-  accepted probes are not jointly DRC-validated.
-- `DePlace::commit` handles Add/Replace/Delete. Standard-cell changes update only
-  Network lookup maps and Grid occupancy/padding, preserving the std Node and
-  DB ID on Replace and leaving std UDM untouched. Filler changes still update
-  UDM, Network and Grid. The whole batch is preflighted before mutation;
-  this checks final occupancy and feasibility, not DRC. A missing, ambiguous,
-  wrong-master or already imported std Add instance rejects the batch.
-  Replace preserves the std/filler classification; use Delete + Add to cross
-  that boundary.
-- Placement/search helpers use the destination's reference outputs
-  `ccRecords` and `rtOrient`, with no pointer overloads or `replacedCell`
-  argument. Only accepted candidates publish outputs. Replacement probes
-  carry the existing Node ID and DB ID; insertion probes have no Node ID.
-- Runtime placement reads use Network Node coordinates/master/orientation and
-  Grid occupancy. Initial-location and overlap pixel/boundary visitors no longer
-  read retained std UDM placement. New placement orientation comes from the
-  destination site/site pattern before Grid painting. Overlap library shapes
-  are translated by the Node's core-relative origin exactly once.
-- Std commit applies the already preflighted proposal directly; the redundant
-  second commit/UDM-validation path was removed. `addFillerNode` delegates to
-  the common import path instead of duplicating it.
+| Operation | Entry point | Successful result |
+| --- | --- | --- |
+| Resize at the current origin | `isLegal(inst, master, changes)` | Filler records followed by one same-ID std Replace |
+| Resize with optional relocation | `isLegal(inst, master, va, diameter, changes)` | Same transaction, with the accepted coordinates |
+| Return location and orientation | `findLeg(instId, va, diameter, master, changes, rtOrient)` | Same transaction plus core-relative DBU coordinates and destination orientation |
+| Pin-anchored insertion | `findLeg(pin, va, diameter, master, changes)` | Filler records followed by one named std Add |
+| Standalone removal | Repair-capable checker with `cell == nullptr` and one std Delete | Filler records only. The caller includes the original std Delete once. |
 
-The engine API remains:
+`findLeg` returns `(-1, -1)` on failure. The Node-pointer overload delegates
+to the LeafCellID path. The public DePlace API has no separate
+`isLegalRemoval()`. For removal use the checker as described above or the
+[test command](#test-command). Probes preserve any existing output prefix.
+The prefix is outside the placement overlay. Independently probed changes
+have no joint DRC validation.
+
+### Resize and move
+
+`isLegal` first tries a same-footprint replacement at the original
+position. For a new footprint or a failed fast path it delegates to the
+LeafCellID overload. Both paths use `findLegAtOrigin`. A temporary replacement
+carries the original Node ID and LeafCellID. An insertion has no Node ID.
+Keep the destination's `ccRecords` and `rtOrient` reference outputs.
+The `[FRPORT]` comments in [DePlace.cpp](src/DePlace.cpp) and
+[Place.cpp](src/Place.cpp) mark the relevant integration points.
+
+Each candidate describes the **final layout**. `checkPixels` builds real
+Deletes for the old std and intersecting editable fillers. FR fills exactly
+the union of their sites minus the final target. A full standalone refill
+of the old footprint is never a prerequisite for resize. This covers
+partial and disjoint moves, size changes and one/two-row transitions.
+The selected footprints must cover every target site. Reject unrelated
+filler Deletes, unowned sites and final padding conflicts.
+
+The origin and returned coordinates are core-relative DBU. Search rectangles
+and optional voltage areas use absolute DBU. `diameter` is a nonnegative DBU
+extension. Zero requires the original aligned position for a replacement.
+Relocation tries up to 256 candidates per rectangle. Search uses a local Node
+copy, validates the destination site stack and master symmetry, and publishes
+changes and orientation only on success. The PinID path reads an external
+UDM pin anchor. Missing physical terms fail the probe.
+
+## Ownership and call sequence
+
+1. Import the full master catalog, including masters without placed instances.
+   Finalize filler settings and complete Network creation and Grid painting.
+2. Call `initPlacementDRC()`. It refreshes Master and Node classification via
+   `Network::updateFillerClassification` before constructing the checker.
+   The default DePlace constructor does this after Grid initialization.
+   Owners of the explicit `DePlace(PhysDesMgr*)` path must arrange the same setup.
+3. Register the destination checkers. The local tree registers
+   ImplantLayerChecker. It borrows Grid and Network and lazily creates one
+   engine via `std::call_once`. The checker must outlive the engine.
 
 ```cpp
 explicit FillerRepairEngine(const ipl::ImplantLayerChecker& checker);
@@ -60,152 +66,113 @@ bool isReady() const;
 RepairOutcome repair(const ipl::CheckRequest& request) const;
 ```
 
-`isLegal(inst, master, changes)` now permits resizing at the original position.
-Use `isLegal(inst, master, va, diameter, changes)` to allow position search;
-use `findLeg(instId, va, diameter, master, changes, rtOrient)` to always run
-virtual removal preparation and get the final location along with the
-transaction. `diameter` is a nonnegative DBU extension, zero forbids movement
-for an existing instance, and `va` uses absolute design coordinates. All
-`findLeg` entry points return core-relative DBU (matching the change records) or
-`(-1, -1)`. At most 256 positions are tried per relocation search rectangle.
-The PinID overload deliberately uses an external UDM physical-pin anchor;
-callers must keep it current. Missing terms fail without publishing output.
-No verified pin-to-live-Node/current-master mapping API is present in this tree.
+For each request, the caller supplies the target identity and master through
+`CheckRequest::cell` and its final placement through `x`, `y` and `orientation`.
+Keep the old instances in Grid and Network until commit.
 
-The destination-named `findLegAtOrigin(origin, Node*, va, diameter, changes,
-rtOrient)` is the only shared search. It uses the supplied core-relative origin, searches a local Node
-copy and returns core-relative DBU, with a single Grid-to-DBU conversion.
-The Node-pointer resize overload is only a compatibility delegate to the
-LeafCellID entry. Successful resize publishes final filler operations plus
-one identity-preserving std Replace and the site orientation. Failure leaves
-both the caller's change prefix and orientation unchanged. Preparation stays
-request-local, calls ImplantLayerChecker only and may fail without blocking
-the final target. The probe never registers or modifies library masters.
-The public LeafCellID `findLeg` contains the resize transaction directly;
-there is no additional resize helper to migrate. `isLegal` keeps its original
-same-footprint fast path, then delegates to that public API on failure.
-`checkPixels` keeps editable-filler and site-orientation selection inside its
-body, with no extra helper declaration to port. Concrete `[FRPORT]` comments
-mark these changes in the three destination functions.
-The destination's `checkPixels` must match
-this branch's temporary-Node ID/LeafCellID replacement recognition and internal
-overlay assembly; it must not require old std Deletes in the caller's output prefix.
-It still requires the existing Grid site-stack/padding APIs and symmetry
-checks. Preserve any destination-specific pixel checks not present in this branch.
+| Stage | Record ownership |
+| --- | --- |
+| Input overlay | Only real Deletes, with at most one old std. Staged Adds and Replaces are invalid. |
+| Implant candidate validation | `checkPlaceWithOverlays` receives the original request plus candidate filler Adds and Replaces. The Delete list stays on the request. |
+| FR result | Real filler Deletes exactly once, new fillers with their final masters, and effective surrounding filler Replaces. The caller owns the std operation. |
+| Other registered checkers | For a non-null target, validate copies of the final filler result and the input Deletes. Rejection or editing either vector fails the probe. |
+| DePlace transaction | Publish the full filler result and the std operation once. Pass the accepted batch to `commit` without adding any more Deletes. |
 
-Removal preparation is `CheckRequest{nullptr, ..., {oldStdDelete}}`; only
-ImplantLayerChecker sees this intermediate request. A failed preparation does
-not block the final search. Every final target candidate runs the full
-registered checker set. FR rebuilds the released site union minus that target,
-including disjoint old/new regions, against a committed-placement DRC baseline.
-DePlace rejects final target/filler padding collisions before reporting success.
+The ordinary `checkDRC` overload only checks. The two-vector overload runs
+ImplantLayerChecker first regardless of registration order. Standalone removal
+uses only this checker. A direct-legal target bypasses FR only when coverage
+is exact and no real filler Delete needs to be published. Exact cover may
+need surrounding swaps. Any released sites require a complete checked tiling.
 
-## Ownership and call sequence
+### Commit and live placement
 
-DePlace owns Design references, Grid, Network and fillerSetting. The checker
-borrows those objects and lazily owns one engine, initialized with
-`std::call_once`. The engine obtains the same objects from the checker.
+- Serialize commits and external edits against placement readers. Multiple
+  read-only probes can share the engine. Each repair reads current Network
+  Nodes and Grid occupancy through request-local caches. PlacementDRC shares
+  one process-lifetime TBB arena.
+- For a std Add, the caller first creates the UDM instance with the returned
+  name and master. Commit resolves the real ID. Missing, ambiguous, fixed,
+  wrong-master and already imported instances reject the batch.
+- Std Add, Replace and Delete update Network and Grid only. Replace preserves
+  the Node and DB ID. The caller maintains std UDM state and net connectivity.
+  Runtime overlap checks use the live Node orientation and translate library
+  shapes by the core-relative Node origin once.
+- Filler Add, Replace and Delete synchronize UDM, Network and Grid. Replace
+  preserves the std/filler classification. Commit checks final occupancy,
+  padding, identity and feasibility before mutation. Callers own DRC checks.
+- The next probe sees the committed placement through the same engine. Rebuild
+  the checker and engine only when setup inputs such as masters, rules, site
+  geometry or filler settings change. A new engine starts a new name sequence.
 
-Before publishing checker workers:
+## Filler configuration and naming
 
-1. Configure the final fillerSetting and import the complete master catalog,
-   including masters without placed instances.
-2. Complete Network creation, Grid initialization and occupancy painting.
-3. Call `initPlacementDRC()`. Its first step,
-   `Network::updateFillerClassification(*filler_setting_)`, sets every
-   Master's filler flag from configured LibCellIDs and every Node's type from
-   its Master.
-4. Register the available checker set. The current repository registers one
-   ImplantLayerChecker; other destination checker registrations remain
-   commented because their implementations are not included here.
+`fillerSetting::addFillerCell` rejects unknown cells, skips
+`LibCell::getDontUse()` entries and deduplicates physical library IDs in
+input order. If no configured IDs resolve, the engine consults the Network
+filler flags. Follow order defaults to enabled and ranks legal new-filler
+choices. With it disabled, FR prefers the target VT when available.
+`1:2` forbids horizontal contact between a one-site and a two-site filler
+in either order on any shared row. The check covers new Adds against surviving
+fillers and other Adds. It leaves existing pairs alone.
 
-`importDb()` imports placement data; the default DePlace constructor creates
-the checker after Grid initialization. An owner using the explicit
-`DePlace(PhysDesMgr*)` setup path must complete the same sequence.
+### Engine-local filler serial
 
-```text
-DePlace::isLegal / findLeg
-  -> PlacementDRC::checkDRC(temp, x, y, orientation, changes, overlayChanges)
-  -> ImplantLayerChecker::check
-  -> lazy FillerRepairEngine::repair(CheckRequest), when needed
-  -> ImplantLayerChecker::checkPlaceWithOverlays
-  -> remaining checkers validate the final filler transaction read-only
-  -> DePlace assembles the complete accepted transaction
-  -> caller serializes DePlace::commit against placement readers
-```
+A typical Add is `ECOFILLER_FILLER_REPAIR_6_814_W342_H1_2_C12524_F17`.
+The [name format](../../docs/filler_vt_overlay_repair_spec.md#filler-names-and-serial-lifetime)
+retains the configured prefix, geometry, zero-based tile index and anchor
+Node ID. The final `_F17` identifies this Add within the live engine.
 
-The ordinary checkDRC overload is direct-only. The two-vector overload runs
-ImplantLayer first, irrespective of registration order, then validates its
-finalized filler transaction with every other checker. Those checkers receive
-only real Delete overlays, not staged preparation Add/Replace records. Editing
-either validation vector is rejected. Results are published only after all
-validators pass; the caller's preserved output prefix is not a new overlay.
-Real filler Deletes invoke FR even for exact direct-legal coverage, so their
-output is not lost. Non-exact coverage also invokes repair because released
-sites still need fillers.
+- The counter lives in `FillerRepairEngine::Impl`. No new public API, checker
+  record, Network field or commit hook is needed. The two engine copies must
+  stay synchronized.
+- All threads share a 64-bit atomic counter. Each new candidate Add reserves a
+  serial before checker evaluation. Alternate masters of the same Add reuse
+  its name. Discarded probes create gaps. Commit, move and deletion never
+  release a serial. Compare placement and master choices across probes
+  separately from the generated name.
+- The range is `1` through `18,446,744,073,709,551,615` (`2^64 - 1`).
+  The next allocation fails with no solution. Enable `FR_VERBOSE=1` before
+  engine construction to see `FillerSerialExhausted`. Swaps need no serial.
+- **Uniqueness is per engine.** The counter is in memory. Reloading a design
+  or replacing the engine restarts it. Pre-existing and externally created
+  names can still collide. FR performs no UDM traversal for filler naming.
+  The separate std Add paths can inspect live names. Pin insertion uses
+  `DPL_STD_<row>_<column>_M<LibCellID-index>` with a collision suffix.
 
-## Lifetime and configuration
-
-Master geometry, VT/compatibility metadata, checker rules, Grid geometry and
-filler settings are setup data. Rebuild checker/engine when those inputs
-change. Ordinary placement commits do not require rebuilding them.
-
-Every repair reads current nodes, masters, coordinates, orientation, DB IDs
-and names through request-local placement caches. Concurrent read-only repairs
-are supported; DB/Grid/Network mutation must not overlap them. Commit must
-finish before subsequent repair calls. Network/Grid are authoritative for std
-placement after a commit; the caller owns std UDM updates. Filler placement
-remains synchronized across UDM, Network and Grid.
-PlacementDRC's shared TBB arena is published once during setup and lives until
-process shutdown, rather than being deleted by an arbitrary PlacementDRC owner.
-
-Configured filler order controls Add choices when follow-order is enabled.
-Avoid patterns are absolute positive site-width pairs: `1:2` forbids
-horizontal abutment of a one-site and two-site filler, in either order, in
-any shared row. This policy constrains new Adds and their filler neighbors;
-it does not retile pre-existing forbidden pairs. Site/orientation checks
-precede Add ranking.
-
-Generated filler names append
-`FILLER_REPAIR_<row>_<column>_W<width-DBU>_H<height-rows>_<add-index>_C<targetId>_F<serial>`
-to the configured prefix, inserting one separator underscore only when the
-prefix does not already end in one. An empty or absent prefix uses
-`FILLER_REPAIR_` directly.
-Each engine assigns a unique atomic serial to every candidate Add before checking it.
-Discarded probes consume serials and parallel probes can receive them in any order.
-Repair fails on serial exhaustion. The sequence starts at 1 for each new engine.
-Repair does not scan UDM, so the guarantee excludes pre-existing names and other engines.
-DePlace findLeg uses `DPL_STD_<row>_<column>_M<LibCellID-index>` with
-collision suffixes. CellChangeRecord coordinates are core-relative DBU;
-filler commit converts them to absolute DB coordinates. The caller uses the
-same core offset when creating a std Add's UDM instance.
+During migration, confirm that the destination rejects an occupied name in
+the intended hierarchy before creating a cell. DePlace checks duplicate
+names within a batch and calls `UnlChange_addCell::feasible()` for filler
+Adds. Fake UDM checks live names there. Native UDM behavior is unverified.
+A `createLeafCell` name-conflict assertion should prompt a check of the
+existing owner/name and whether the engine was reconstructed.
 
 ## Files to migrate
 
-Copy `src/dpl2/src/fillerRepair2/` to the destination's
+Copy [`src/dpl2/src/fillerRepair2/`](src/fillerRepair2/) to the destination's
 `src/dpl2/src/fillerRepair/`. It contains the engine, planner, retiler,
 internal headers, CMake and two GoogleTest sources. The local harness checks
 the shared implementation files against the exercised fillerRepair sources
 and compiles the copy under its destination directory name.
 
-| Destination touch point | Required integration |
+| Destination touch point under `src/dpl2/` | Required integration |
 | --- | --- |
-| `drc/ImplantLayerChecker.h/.cpp` | CheckRequest, overlay validation/Add support, lazy engine dispatch and batch oracle |
-| `drc/DRCChecker.h`, `PlacementDRC.h/.cpp` | Two-vector interface and publication only after every checker passes |
-| `DePlace.h/.cpp`, `Place.cpp` | Temporary-node probes, complete transaction assembly and commit |
-| `dbToOpendp.cpp` | Full master import and checker initialization after Grid setup |
-| `infrastructure/network.h/.cpp`, `Objects.h` | Stable IDs/maps, filler classification and CellChangeRecord wire |
-| `infrastructure/Grid.h/.cpp` | Full site-stack orientation checks and Node-based runtime overlap geometry |
-| `infrastructure/fillerSetting.h/.cpp` | Configured master IDs/order/prefix and site-width avoid patterns |
+| `src/drc/ImplantLayerChecker.h/.cpp` | CheckRequest, overlay validation/Add support, lazy engine dispatch and batch oracle |
+| `src/drc/DRCChecker.h`, `src/PlacementDRC.h/.cpp` | Two-vector interface and publication only after every checker passes |
+| `include/dpl2/DePlace.h`, `src/DePlace.cpp`, `src/Place.cpp` | Temporary-node probes, complete transaction assembly and commit |
+| `src/dbToOpendp.cpp` | Full master import and checker initialization after Grid setup |
+| `src/infrastructure/network.h/.cpp`, `src/infrastructure/Objects.h` | Stable IDs/maps, filler classification and CellChangeRecord wire |
+| `src/infrastructure/Grid.h/.cpp` | Full site-stack orientation checks and Node-based runtime overlap geometry |
+| `src/infrastructure/fillerSetting.h/.cpp` | Master filtering via `getDontUse()`, order, prefix and site-width pairs |
 | `dpl2ui/testFillerRepairCmd.cc/.hh` | Optional direct checker/commit test command |
-| `drc/ImplantLayerCheckerHelper.h/.cpp` | Required by the helper-based integration GoogleTest and dump replay |
+| `src/drc/ImplantLayerCheckerHelper.h/.cpp` | Required by the helper-based integration GoogleTest and dump replay |
 
-Use only missing destination changes at these touch points; preserve the
-destination's existing checker implementations and registration. Do not copy
-`src/dpl2/local/`, `src/dpl2/test/local/`, fake UDM headers or build
-directories.
+Preserve existing destination checkers and registration. Exclude
+`src/dpl2/local/`, `src/dpl2/test/local/`, fake UDM headers and build
+directories. When updating an otherwise current port for the serial change,
+the runtime delta is confined to `FillerRepairEngine.cpp`. Also copy the
+updated `test/FillerRepairIntegrationTest.cpp` to run the concurrency test.
 
-The minimal parent CMake connection is:
+Connect the payload to the parent CMake target after defining `dpl2Lib`.
 
 ```cmake
 add_subdirectory(src/dpl2/src/fillerRepair)
@@ -217,153 +184,123 @@ The payload compiles `RepairPlanner.cpp`, `FillerRetiler.cpp` and
 `dpl2_filler_repair_deps` interface target first for UDM, infra, checker and
 TBB include/link dependencies. With `UV_BUILD_TESTS`, the payload contributes
 both test files as an object library to the destination's UNIT_TESTS
-collection; the parent provides GoogleTest and its executable.
+collection. The parent provides GoogleTest and its executable.
 
 ## Verification
 
-Validated on 2026-11-25 with complete default-target builds:
+The Linux run on 2026-12-18 used GCC 13.3, Debug and fake UDM at
+`21bf800f`. These counts describe that run. The focused repetitions and
+standalone integration runs reuse cases from the full suite.
 
-- Normal (AppleClang 17): 511/511 tests passed.
-- ASan (Command Line Tools AppleClang 21): 511/511 tests passed.
-- Six focused regressions cover the destination resize entry, shared search
-  and fast-path rejection without a valid radius/Implant checker. Node-pointer
-  and LeafCellID entry results are compared on successful and rejected probes.
-  Existing regressions cover stale/invalid std UDM geometry, translated overlap
-  shapes, live placement seeds/site orientation and missing physical-pin terms.
-- The command regression verifies that only ImplantLayerChecker sees virtual
-  removal, while final validation still runs other checkers and rejects without mutation.
-  Captured output also verifies explicit operation/kind labels, pending versus
-  final counts, zero committed records on rejection and caller-owned std UDM state.
-- Both builds include commit/command tests, destination wiring and migration
-  parity/compile gates. The legacy ECO command is now compile-checked too.
-- `git diff --check` passed; no checker goldens or repair algorithms changed.
+| Check | Result |
+| --- | --- |
+| Full CTest | 516 passed, 0 failed, 0 skipped, 0 disabled |
+| Migration integration executable | 84 passed with logging unset and 84 with `FR_VERBOSE=1` |
+| Same-gap concurrent removal | 50 passes. Each run checked 8 threads × 32 probes × 2 Adds, all 512 serials distinct. |
+| Shuffled commit and probe regressions | 4 tests × 30 passes. The ECO case ran 64 shrink, move and grow cycles per pass, with 192 commits. |
 
-Run the complete CMake build, which includes the commit/command executable
-and compile-only destination wiring as well as the planner/checker tests.
-These are the commands used for this validation; the explicit ASan compiler
-and SDK paths apply to the current macOS host:
+The [concurrency test](src/fillerRepair2/test/FillerRepairIntegrationTest.cpp)
+issues uncommitted repairs against one shared engine. The
+[resize and commit test](test/local/resize_move_test.cpp) moves the new
+filler from column 10 to 12, grows the std cell over column 10 and shrinks
+it again. The preceding filler is still live at 12. Each refill at 10 must
+get a fresh name. The test checks Grid, Network and fake UDM after each
+commit. [Command tests](test/local/commit_test.cpp) exercise failure cleanup
+when a separate engine predicts a name already held by a UDM-only instance.
+
+### Reproduce the run
+
+Use the repository root with CMake 3.20 or newer, Ninja, a C++20 compiler,
+GoogleTest, Boost, TBB and zlib. Build the default targets so the commit
+executable and migration checks are included.
 
 ```bash
-cmake -S src/dpl2/test -B src/dpl2/test/build/doc-sync-normal \
-  -DCMAKE_BUILD_TYPE=Debug -DDPL2_TEST_USE_FAKE_UDM=ON -DDPL2_ENABLE_ASAN=OFF
-cmake --build src/dpl2/test/build/doc-sync-normal --parallel 4
-ctest --test-dir src/dpl2/test/build/doc-sync-normal --output-on-failure --parallel 4
-
-cmake -S src/dpl2/test -B src/dpl2/test/build/doc-sync-asan-clang21 \
-  -DCMAKE_BUILD_TYPE=Debug -DDPL2_TEST_USE_FAKE_UDM=ON -DDPL2_ENABLE_ASAN=ON \
-  -DCMAKE_CXX_COMPILER=/Library/Developer/CommandLineTools/usr/bin/clang++ \
-  -DCMAKE_OSX_SYSROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
-cmake --build src/dpl2/test/build/doc-sync-asan-clang21 --parallel 4
-ctest --test-dir src/dpl2/test/build/doc-sync-asan-clang21 --output-on-failure --parallel 4
+cmake -S src/dpl2/test -B build-fr-atomic -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DDPL2_TEST_USE_FAKE_UDM=ON
+cmake --build build-fr-atomic --parallel 2
+ctest --test-dir build-fr-atomic --output-on-failure -j2
 ```
 
-The gate covers planner/internal cases, unchanged checker golden expectations,
-one/two-row targets, 50/75/90% integration utilization, exact/non-exact
-multi-filler coverage, order/avoid patterns, bounded failures, concurrency,
-zero probe mutation, complete probe/commit transactions and engine reuse
-after commit. FillerRepair and migration payload targets use
-`-Wall -Wextra -Werror`; delivered infra/checker sources retain visible
-warnings without treating all of them as errors. The pure planner also
-compiles at C++17.
+Run the integration executable directly to select the log mode. The CTest
+registration enables tracing for these tests.
 
-Removal coverage is split at the existing test boundary: internal tests call
-the real retiler on the released standard-cell footprint (one/two rows,
-multi-height preference, single-height fallback, no exact cover and budget
-exhaustion). Integration tests call the actual null-target engine API and
-check filler transactions, row orientation and unchanged Network/Grid state.
-The fake-UDM runtime additionally removes a two-row standard cell with only
-single-row-high filler masters. Both released rows must be filled using real
-Grid site orientations; the database-free helper lacks that row/site context.
-Both use five-row fixtures with at least six cells per row at 50/75/90%
-utilization; no runtime dependencies were added to the internal test target.
-The 15 internal removal variants are registered in `internalCases()` under
-`FillerRepairInternalCases/FillerRepairInternalTest`, not a separate suite.
+```bash
+unset FR_VERBOSE
+build-fr-atomic/dpl2_filler_repair2_integration_test
+FR_VERBOSE=1 build-fr-atomic/dpl2_filler_repair2_integration_test
+build-fr-atomic/dpl2_filler_repair2_integration_test \
+  --gtest_filter='FillerRepairConcurrencyTest.*' --gtest_repeat=50
 
-On macOS the harness disables ASan container-overflow annotations because
-Homebrew GoogleTest is an uninstrumented static library; other configured
-AddressSanitizer checks remain enabled.
+filter='DePlaceResizeMove.ConcurrentProbesKeepFinalTransactionsRequestLocal'
+filter+=':DePlaceResizeMove.RepeatedResizeCommitsKeepMovedFillerNamesUnique'
+filter+=':FillerRetileCommit.GeneratedNameUsesTargetIdAndIgnoresUnrelatedNames'
+filter+=':DePlaceResizeMove.FindLegByIdResizesAtOriginAndPreservesCallerPrefix'
+build-fr-atomic/dpl2_commit_test --gtest_filter="$filter" \
+  --gtest_shuffle --gtest_random_seed=1234 --gtest_repeat=30
+```
 
-The current macOS 27 host's Xcode clang 17 ASan runtime deadlocks during
-initialization, before main, even for a minimal program. The installed Command
-Line Tools clang 21 with its matching SDK runs that program successfully;
-the ASan validation therefore uses that toolchain without changing xcode-select.
+Internal tests exercise the planner and retiler without the database.
+Integration cases cover 50%, 75% and 90% occupancy, exact and non-exact
+coverage, one/two-row refill, order and avoid patterns, and bounded failure.
+Runtime cases exercise partial and disjoint moves, height changes, padding,
+shifted cores, stale std UDM geometry, empty pin anchors and caller-prefix
+isolation. They include a legal resize where a standalone refill would fail.
+An optional ASan build uses `-DDPL2_ENABLE_ASAN=ON` in a separate build
+directory. The counts above cover the Debug build only.
 
-The runtime regression gate also covers std UDM immutability, repeated
-resize/removal, caller-created std Add identity/preflight, stale or invalid
-std UDM geometry, live overlap-shape translation, shifted-core/padding
-coordinates, destination-site orientation and absent physical-pin anchors.
-Checker/engine algorithms and destination checker golden expectations are
-unchanged by this audit. The two fillerRepair implementation copies remain
-identical and are both compiled.
-Destination-entry tests additionally cover size up/down, 1h/2h transitions,
-partial/disjoint moves, caller-prefix isolation, failure orientation preservation,
-removal-preparation failure followed by final success, and concurrent calls
-through both isLegal and the LeafCellID entry. A five-row, six-cells-per-row
-114-DBU-site fixture checks shifted-core coordinates, INT_MAX radius clipping,
-PinID result units and explicit/unaligned/negative search origins without mutation.
+## Test command
 
-The local OpenROAD fixtures cover direct repair, 19 mixed-height checks with
-implant rules, and a Nangate45 1h -> 2h -> 1h placement round trip. The latest
-recorded fixture run is 2026-11-19; it is not a native UDM run. The local wire
-updates only its UDM projection for fillers, not source ODB/write_def.
-Historical performance and TSan measurements are retained in Git history,
-not treated as validation of this revision.
+**`test_filler_repair` changes placement on success.** Use a disposable
+design. The examples assume a movable std cell `U1` and a valid replacement
+master `M2H`. Run each example on its own copy.
 
-`test_filler_repair -inst U1 ?-master {}?` checks std removal/refill.
-With `-master M2H ?-diameter DBU?`, resize uses `probeResize`: virtual removal
-calls ImplantLayerChecker directly; final placement uses `legalCellInRect`
-and the full registered checker set, not the public `findLeg`. Diameter defaults to zero
-(original position only); an explicit diameter also enables same-size moves.
-The command creates caller-owned std Add instances before commit and removes
-them if the batch rejects. Std Replace/Delete leaves UDM untouched.
-Its output labels INPUT OVERLAY as simulation-only and resize PREPARATION as
-pending/DO NOT COMMIT, then prints a final filler summary and one detailed
-FINAL COMMIT TRANSACTION. Records use explicit DELETE/ADD/REPLACE and
-STD/FILLER labels with old/new state. COMMIT RESULT counts only the final
-transaction and identifies actual UDM versus Network/Grid effects. A Replace
-is not called a swap, and a failed caller-created std Add rollback may retain
-a UDM ID/tombstone rather than restoring the UDM byte-for-byte.
+```tcl
+test_filler_repair -inst U1
+test_filler_repair -inst U1 -master M2H -diameter 100
+```
+
+Omitting the master or passing `-master {}` requests full removal and refill.
+A different-size master or explicit nonnegative `-diameter` selects resize.
+`probeResize` checks final candidates through `legalCellInRect` with all
+registered checkers. Diameter defaults to zero DBU. Non-search replacements,
+removal and explicit filler overlays call ImplantLayerChecker directly.
+
+Read `INPUT OVERLAY (SIMULATION ONLY)`, `FINAL FILLER CHANGES`,
+`FINAL COMMIT TRANSACTION` and `COMMIT RESULT` in order. The command puts its
+std action first and appends the complete filler result once. Its std Add
+name uses `FR_TARGET_<DB-index>` plus any needed suffix. It creates that
+instance in UDM before commit and removes it on rejection. An allocated
+ID or tombstone may remain. Only the final commit result confirms mutation.
+
+Detailed FR logging defaults to off. Unset, empty and `0` disable it.
+`FR_VERBOSE=1` enables candidate diagnostics and old/new details including
+IDs, names, masters, site widths and orientations. A new Add has no assigned
+DB ID until commit. Checker and command messages are independent of FR traces.
 
 ## Remaining destination work and limits
 
-- Map filler `DePlace::commit` Add/place operations and caller-owned std Add
-  creation to real UDM APIs. The local
-  `UnlChange_addCell/placeCell` signatures and error behavior are test
-  contracts, not verified real UDM declarations. Confirm CellChangeRecord
-  field/ID variants and preserve target connectivity on Replace. Local tests
-  prove stable IDs/Node/Pin/Edge references; fake UDM has no logical net model,
-  so real size-cell port mapping and connectivity need destination coverage.
-- Run isLegal, findLeg, mixed commits and subsequent repairs on a real UDM
-  design with the complete destination checker set. Local registration does
-  not validate the missing checkers' interaction with filler changes. Those
-  checkers must validate final fillers and real mixed Delete overlays read-only;
-  removal-only preparation is routed exclusively to ImplantLayerChecker.
-- Provide the commit/read barrier and coordinate caller-owned std UDM edits
-  with the authoritative Network/Grid placement and filler UDM changes.
-  The preflight rejects ordinary invalid batches before mutation; commit has
-  no rollback journal for allocation failures or unexpected UDM exceptions.
-- Std-cell name generation scans live Network nodes. If the caller retains a removed
-  std instance only in UDM, a later generated-name collision can be rejected
-  by commit; callers must manage the corresponding UDM lifecycle.
-- The local OpenROAD importer projects ODB into fake UDM. Filler commits and
-  caller-owned std Add creation modify that projection, not the source ODB
-  or a later write_def. Std Replace/Delete commits change only Network/Grid.
-  Source-ODB writeback remains separate work.
-- The local site-stack adapter handles ordered TechSite/orientation pairs.
-  The actual proprietary UDM pattern element type was not available;
-  map any different representation in `normalizeSitePattern` in Grid.cpp.
-  Unknown explicit pattern representations fail closed. This OpenDB version
-  projects individual master sites but does not retain explicit LEF patterns.
-- Placement over empty sites is outside the probe contract. Selected old std
-  and real filler footprints must cover every target site. Padding-constrained
-  tilings may fail safely instead of searching alternative padding-aware tilings.
-  The new buffer is geometrically added;
-  real opto net connections still need destination integration.
-- Search is bounded: defaults include 16 tilings, 100000 geometric states,
-  512 checker candidates per planner window and 2048 per repair. Any returned
-  solution must pass the checker. If none is found within the caps, the result
-  has no solution and no partial changes; truncation does not prove infeasibility.
-- Large-design latency still needs profiling: relocation repeats name/placement
-  reads and guard checks for each candidate, and the shared arena currently uses
-  32 workers. Tune total opto/TBB concurrency against destination workloads.
+- Verify native UDM Add, place and error handling, owner-scoped names,
+  `CellChangeRecord` fields and IDs. Fake UDM lacks a logical net model.
+  Stable Node, Pin and Edge references alone cannot establish size-cell
+  port mapping and buffer connectivity.
+- Exercise mixed commits and subsequent probes with the full destination
+  checker set. Other checkers must validate both vectors without editing
+  them. Standalone removal runs only ImplantLayerChecker.
+- Provide a read/write barrier and coordinate caller-owned std UDM edits.
+  Preflight rejects invalid batches before placement mutation. Unexpected
+  exceptions after mutation have no rollback journal. Manage retained std
+  instances in UDM, since std naming sees only Network and pending Adds.
+- The local OpenROAD bridge updates a fake UDM projection. Persisting
+  those changes to the source ODB block or `write_def` needs separate work.
+- The site-stack adapter accepts ordered TechSite/orientation pairs.
+  Map different native representations in `normalizeSitePattern` in Grid.cpp.
+  Unknown patterns fail closed. The local OpenDB projection retains
+  individual sites but loses explicit LEF patterns.
+- A target cannot use whitespace. Final padding checks can reject a body-only
+  tiling without exploring all padding-aware alternatives. The engine retains
+  up to 16 tilings and explores up to 100,000 geometric states. Checker limits
+  default to 512 candidates per planner window and 2048 per repair. Failure
+  within those limits does not prove infeasibility.
+- Profile large-design latency and shared TBB concurrency on destination
+  workloads. Relocation can trigger a fresh repair for each candidate.
+  The current shared arena uses 32 workers.
