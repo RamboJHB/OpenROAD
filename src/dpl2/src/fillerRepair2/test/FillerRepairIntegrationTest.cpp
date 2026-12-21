@@ -63,7 +63,7 @@ MasterItem master(MasterId id,
   return item;
 }
 
-MasterItem twoRowMaster(MasterId id, bool filler, Dbu width)
+MasterItem twoRowMaster(MasterId id, bool filler, Dbu width, LayerId nLayer = 0)
 {
   MasterItem item;
   item.masterId = id;
@@ -72,11 +72,11 @@ MasterItem twoRowMaster(MasterId id, bool filler, Dbu width)
   item.siteHeight = kRowHeight;
   item.isFiller = filler;
   item.shapes = {
-      {id, 4 * id, 0, rect(0, 0, width, kRowHeight / 2)},
-      {id, 4 * id + 1, 3, rect(0, kRowHeight / 2, width, kRowHeight)},
-      {id, 4 * id + 2, 3,
+      {id, 4 * id, nLayer, rect(0, 0, width, kRowHeight / 2)},
+      {id, 4 * id + 1, nLayer + 3, rect(0, kRowHeight / 2, width, kRowHeight)},
+      {id, 4 * id + 2, nLayer + 3,
        rect(0, kRowHeight, width, 3 * kRowHeight / 2)},
-      {id, 4 * id + 3, 0,
+      {id, 4 * id + 3, nLayer,
        rect(0, 3 * kRowHeight / 2, width, 2 * kRowHeight)}};
   item.rawShapes = item.shapes;
   return item;
@@ -694,6 +694,66 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_TRUE(result.isLegal);
   EXPECT_TRUE(result.diagnostics.empty());
   EXPECT_EQ(replaced->getMaster()->getId(), originalMaster);
+}
+
+TEST(FillerRepairEditLimit, OnlyFullyContainedFillersMaySwapButAllParticipateInDrc)
+{
+  constexpr RowId row = 2;
+  constexpr ColId targetCol = 4;
+  // The third neighbor in row 0 spans [7,9), setting the box's right edge.
+  // The only HVT filler spans two rows and is flush, straddling or outside.
+  for (const ColId col : {7, 8, 9}) {
+    SCOPED_TRACE(col);
+    auto data = input();
+    data.rules = {{0, RuleSource::Spacing, 1, 5 * kSiteWidth}};
+    data.masters[2] = master(2, 0, false, 2 * kSiteWidth);
+    data.masters[3] = twoRowMaster(3, true, 2 * kSiteWidth);
+    data.masters[4] = twoRowMaster(4, true, 2 * kSiteWidth, 1);
+    data.fillerSetting.fillerMasterIds = {3, 4};
+    std::erase_if(data.placedInsts, [col](const PlacedInst& p) {
+      return (p.rowId == 0 && p.colId == 8)
+             || (p.rowId == row && p.colId == col + 1)
+             || (p.rowId == row + 1 && (p.colId == col || p.colId == col + 1));
+    });
+    for (auto& placed : data.placedInsts) {
+      placed.isFiller = placed.rowId == row && placed.colId == col;
+      placed.masterId = placed.isFiller ? 4 : (placed.rowId == 0 && placed.colId == 7 ? 2 : 0);
+    }
+    ImplantLayerCheckerHelper helper;
+    initializeFixture(helper, data, kDefaultUtilization);
+    Grid& grid = *helper.getGrid();
+    Network& network = *helper.getNetwork();
+    ImplantLayerChecker checker(&grid, nullptr, &network);
+    helper.initChecker(checker);
+    const Node* old = network.getNode(nodeId(row, targetCol));
+    const Node* filler = network.getNode(nodeId(row, col));
+    ASSERT_NE(old, nullptr);
+    ASSERT_NE(filler, nullptr);
+    ASSERT_EQ(grid.getBoundingBox(old->getBBox()).getXH(), UvDist(9 * kSiteWidth));
+    Node target = *old;
+    target.setMaster(network.getMaster(1));
+    const CheckRequest request{&target, GridX{targetCol}, GridY{row}, old->getOrient(), {deleteRecord(*old)}};
+    const auto before = placementSnapshot(grid, network);
+    auto swap = deleteRecord(*filler);
+    swap.op_ = OpType::Replace;
+    swap.new_lib_cell_ = network.getMaster(3)->getDbMaster();
+    const auto checked = checker.checkPlaceWithOverlays(
+        request, rect(0, 0, kColCount * kSiteWidth, kRowCount * kRowHeight - 1), {{}, {swap}});
+    ASSERT_EQ(checked.size(), 2u);
+    ASSERT_FALSE(checked.front().isLegal);
+    ASSERT_FALSE(checked.front().violations.empty());
+    ASSERT_TRUE(checked.back().isLegal);
+
+    const auto result = fillerRepair::FillerRepairEngine(checker).repair(request);
+    if (col == 7) {
+      EXPECT_TRUE(result.hasSolution);
+      EXPECT_TRUE(sameChanges(result.changes, {swap}));
+    } else {
+      EXPECT_FALSE(result.hasSolution);
+      EXPECT_TRUE(result.changes.empty());
+    }
+    EXPECT_EQ(placementSnapshot(grid, network), before);
+  }
 }
 
 TEST_P(FillerRepairIntegrationTest, FixedFillerCannotBeSwappedOrDeleted)

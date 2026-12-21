@@ -475,6 +475,12 @@ class FillerRepairEngine::Impl final
   {
    public:
     explicit RequestPlacementView(const Impl& impl) : impl_(impl) {}
+    void setEditBounds(const ::Rect& bounds) { editBounds_ = bounds; }
+    bool allowsEdit(const ::Rect& body) const
+    {
+      return body.getXL() >= editBounds_.getXL() && body.getXH() <= editBounds_.getXH()
+             && body.getYL() >= editBounds_.getYL() && body.getYH() <= editBounds_.getYH();
+    }
     const std::vector<RowId>& rows() const override
     {
       return impl_.placement_.rows;
@@ -498,6 +504,7 @@ class FillerRepairEngine::Impl final
 
    private:
     const Impl& impl_;
+    ::Rect editBounds_;
     mutable std::map<InstanceId, PlacedInstance> instances_;
     mutable std::map<RowId, std::vector<PlacedInstance>> by_row_;
   };
@@ -985,11 +992,14 @@ FillerRepairEngine::Impl::RequestPlacementView::getUsableMasterCandidates(
                  cat("instance ", fillerInstanceId, " is not a filler")));
     return result;
   }
-  if (!isEditableFiller(impl_.network_->getNode(fillerInstanceId))) {
+  // Keep the entire neighborhood visible to the checker. Only same-size
+  // swaps whose complete live footprint fits the request box are eligible.
+  const Node* node = impl_.network_->getNode(fillerInstanceId);
+  if (!isEditableFiller(node) || !allowsEdit(node->getBBox())) {
     result.diagnostics.push_back(makeDiag(
         Severity::Info,
         "NoneditableFiller",
-        cat("filler ", fillerInstanceId, " is fixed or otherwise not editable")));
+        cat("filler ", fillerInstanceId, " is not editable in this request")));
     return result;
   }
   const MasterInfo* current = masterInfo(placed->masterId);
@@ -1503,7 +1513,7 @@ RepairOutcome FillerRepairEngine::Impl::repair(
     return result;
   }
 
-  const RequestPlacementView view(*this);
+  RequestPlacementView view(*this);
   ipl::CheckRequest request = input;
   std::set<InstanceId> overlayInstanceIds;
   ipl::FillerChanges fillerDeletes;
@@ -1650,6 +1660,7 @@ RepairOutcome FillerRepairEngine::Impl::repair(
 
     std::set<internal::SiteCell> targetSites;
     std::set<internal::SiteCell> deletedSites;
+    ::Rect deletedBounds = network_->getNode(targetId)->getBBox();
     for (int rowOffset = 0; rowOffset < targetHeightRows; ++rowOffset) {
       for (int colOffset = 0; colOffset < targetWidthSites; ++colOffset) {
         targetSites.insert(internal::SiteCell{
@@ -1709,6 +1720,7 @@ RepairOutcome FillerRepairEngine::Impl::repair(
                  " does not intersect the temporary target"));
         return result;
       }
+      deletedBounds = deletedBounds.expand(network_->getNode(id)->getBBox());
       influence.x.xl = std::min(
           influence.x.xl, filler->x - placement_.defaultHaloX);
       influence.x.xh = std::max(influence.x.xh,
@@ -1755,6 +1767,15 @@ RepairOutcome FillerRepairEngine::Impl::repair(
                         targetSites.end(),
                         std::inserter(releasedSites, releasedSites.end()));
     exactCover = deletedSites == targetSites;
+
+    // D covers the destination and the old location, including removal.
+    // Every Delete and retiled Add lies in D. Never grow the edit box with
+    // the planner window or the checker's guard.
+    view.setEditBounds(grid_->getBoundingBox(deletedBounds));
+    if (!view.allowsEdit(deletedBounds)) {
+      skip("OutsideEditBounds", "Delete footprints extend outside the repair box");
+      return result;
+    }
   }
 
   const auto finish = [&](ipl::FillerChanges changes,
