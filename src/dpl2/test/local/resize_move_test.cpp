@@ -654,6 +654,53 @@ TEST(DePlaceResizeMove, FindLegInstanceGrowsAtOriginalSiteWithZeroDiameter)
   fixture.expectConsistent();
 }
 
+TEST(DePlaceResizeMove, IndependentResizePlansCannotDeleteTheSameFillerTwice)
+{
+  ResizeMoveFixture fixture;
+  auto& dp = fixture.dp();
+  const auto before = fixture.snapshot();
+  // Row 2 before either probe: std [8,12), filler [12,14), std [14,20).
+  // The two independent targets [8,13) and [13,18) each consume half of that filler.
+  const auto* filler = dp.getGrid()->gridPixel(GridX{12}, GridY{2})->cell;
+  ASSERT_NE(filler, nullptr);
+  ASSERT_TRUE(filler->isFiller());
+  const auto fillerId = filler->getDbInst();
+  const auto deletes = [](LeafCellID id) {
+    return [id](const auto& change) { return change.op_ == OpType::Delete && change.cell_data_ == CellData{id}; };
+  };
+  std::vector<CellChangeRecord> left;
+  ASSERT_TRUE(dp.isLegal(fixture.target()->getDbInst(), LibCellID(0, 9), left));
+  ASSERT_EQ(std::count_if(left.begin(), left.end(), deletes(fillerId)), 1);
+  auto destination = fixture.area(13, 2, 5);
+  PhysOrientation orient{PhysOrientationE::R0};
+  const auto probeRight = [&](std::vector<CellChangeRecord>& output) {
+    return dp.findLeg(LeafCellID(0, 124), &destination, 1, LibCellID(0, 9), output, orient);
+  };
+
+  // findLeg appends to the caller's output. Its prefix does not change the live Grid.
+  auto combined = left;
+  ASSERT_EQ(probeRight(combined), std::make_pair(13, 2 * frt::kRowHeight));
+  ASSERT_EQ(std::count_if(combined.begin(), combined.end(), deletes(fillerId)), 2);
+  ASSERT_EQ(fixture.snapshot(), before);
+  ASSERT_FALSE(dp.commit(combined));
+  // Removing a duplicate Delete still leaves each refill under the other target.
+  combined.erase(std::find_if(combined.begin(), combined.end(), deletes(fillerId)));
+  ASSERT_FALSE(dp.commit(combined));
+  ASSERT_EQ(fixture.snapshot(), before);
+
+  ASSERT_TRUE(dp.commit(left));
+  const Node* gap = dp.getGrid()->gridPixel(GridX{13}, GridY{2})->cell;
+  ASSERT_NE(gap, nullptr);
+  ASSERT_TRUE(gap->isFiller());
+  ASSERT_NE(gap->getDbInst(), fillerId);
+  std::vector<CellChangeRecord> right;
+  ASSERT_EQ(probeRight(right), std::make_pair(13, 2 * frt::kRowHeight));
+  EXPECT_EQ(std::count_if(right.begin(), right.end(), deletes(fillerId)), 0);
+  EXPECT_EQ(std::count_if(right.begin(), right.end(), deletes(gap->getDbInst())), 1);
+  ASSERT_TRUE(dp.commit(right));
+  fixture.expectConsistent();
+}
+
 TEST(DePlaceResizeMove, FindLegByIdResizesAtOriginAndPreservesCallerPrefix)
 {
   using Layout = ResizeMoveFixture::Layout;

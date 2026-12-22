@@ -886,28 +886,26 @@ TEST_P(FillerRepairIntegrationTest,
     (void) id;
     oldMasters.push_back(node->getMaster()->getId());
   }
+  const CheckRequest request{&temporary, GridX{targetCol}, GridY{targetRow}, PhysOrientationE::MX, overlay};
+  const auto repaired = fillerRepair::FillerRepairEngine(checker).repair(request);
+  ASSERT_TRUE(repaired.hasSolution);
   FillerChanges changes;
-
-  EXPECT_TRUE(checker.check(&temporary,
-                            GridX{targetCol},
-                            GridY{targetRow},
-                            PhysOrientationE::MX,
-                            changes,
-                            overlay));
-  EXPECT_FALSE(changes.empty());
-  EXPECT_EQ(countChanges(changes, OpType::Delete), 2u);
+  ASSERT_TRUE(checker.check(&temporary, request.x, request.y, request.orientation, changes, overlay));
+  EXPECT_TRUE(sameChanges(overlay, request.overlayChanges));
+  EXPECT_TRUE(sameChanges(changes, repaired.changes));
+  std::set<LeafCellID> pendingDeletes{leftDeleted->getDbInst(), rightDeleted->getDbInst()};
   for (const CellChangeRecord& change : changes) {
     const LeafCellID* id = std::get_if<LeafCellID>(&change.cell_data_);
     ASSERT_NE(id, nullptr);
     if (change.op_ == OpType::Delete) {
-      EXPECT_TRUE(*id == leftDeleted->getDbInst()
-                  || *id == rightDeleted->getDbInst());
+      EXPECT_EQ(pendingDeletes.erase(*id), 1u);
     } else {
       EXPECT_EQ(change.op_, OpType::Replace);
       EXPECT_NE(*id, leftDeleted->getDbInst());
       EXPECT_NE(*id, rightDeleted->getDbInst());
     }
   }
+  EXPECT_TRUE(pendingDeletes.empty());
 
   constexpr size_t kWorkers = 8;
   std::array<bool, kWorkers> legal{};
@@ -985,10 +983,18 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_FALSE(result.isLegal);
   EXPECT_TRUE(hasDiagnostic(result, "target_overlay_does_not_intersect"));
 
-  request.overlayChanges = {deleteRecord(*first), deleteRecord(*first)};
+  // Keep full coverage so the duplicate is the only invalid input.
+  request.overlayChanges = {deleteRecord(*first), deleteRecord(*second), deleteRecord(*first)};
   result = checker.checkDirect(request);
   EXPECT_FALSE(result.isLegal);
   EXPECT_TRUE(hasDiagnostic(result, "duplicate_target_overlay"));
+  const auto rejected = fillerRepair::FillerRepairEngine(checker).repair(request);
+  EXPECT_FALSE(rejected.hasSolution);
+  EXPECT_TRUE(rejected.changes.empty());
+  checker.setFillerRepairEnabled(true);
+  FillerChanges output;
+  EXPECT_FALSE(checker.check(&temporary, request.x, request.y, request.orientation, output, request.overlayChanges));
+  EXPECT_TRUE(output.empty());
 
   Node* standardCell
       = network.getNode(targetRow * kColCount + targetCol + 3);
