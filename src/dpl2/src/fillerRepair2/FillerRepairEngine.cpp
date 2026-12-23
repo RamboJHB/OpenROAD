@@ -1791,8 +1791,40 @@ RepairOutcome FillerRepairEngine::Impl::repair(
              && change.orientation_ == node->getOrient();
     });
     RepairOutcome complete;
-    complete.hasSolution = true;
     complete.changes = mergeFillerChanges(fillerDeletes, changes);
+    // Check the actual records after all master overrides and merges. Each Add
+    // must consume distinct released sites, including gaps left of the target.
+    for (const auto& change : complete.changes) {
+      if (change.op_ != OpType::Add) {
+        continue;
+      }
+      const auto* master = masterInfo(network_->getMasterId(change.new_lib_cell_));
+      const auto x = change.x_.getStorage();
+      const auto y = change.y_.getStorage();
+      const GridY row = grid_->gridSnapDownY(DbuY{static_cast<int>(y)});
+      if (master == nullptr || !master->isFiller || master->width <= 0 || master->height <= 0
+          || master->width % placement_.siteWidth || x < 0 || x % placement_.siteWidth
+          || grid_->gridYToDbu(row).v != y) {
+        skip("InvalidRefill", "invalid filler master or unaligned Add origin");
+        return result;
+      }
+      const int col = static_cast<int>(x / placement_.siteWidth);
+      const int width = static_cast<int>(master->width / placement_.siteWidth);
+      for (int dy = 0; dy < master->height; ++dy) {
+        for (int dx = 0; dx < width; ++dx) {
+          if (releasedSites.erase({row.v + dy, col + dx}) == 0) {
+            skip("UnexpectedRefill", cat("duplicate or unreleased site row=", row.v + dy, " col=", col + dx));
+            return result;
+          }
+        }
+      }
+    }
+    if (!releasedSites.empty()) {
+      const auto& first = *releasedSites.begin();
+      skip("IncompleteRefill", cat("missing ", releasedSites.size(), " sites from row=", first.rowId, " col=", first.colId));
+      return result;
+    }
+    complete.hasSolution = true;
     logRepairSuccess(request, complete, status);
     return complete;
   };

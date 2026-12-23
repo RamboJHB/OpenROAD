@@ -1124,6 +1124,83 @@ TEST_P(FillerRepairIntegrationTest,
   EXPECT_EQ(changes.back().y_.getStorage(), targetRow * kRowHeight);
 }
 
+TEST(FillerRepairRetilingTest, BufferCrossingTwoFillersCoversBothGapsInEitherDeleteOrder)
+{
+  // 32 sites before: [      F16       ][      F16       ]
+  // Offset 5 after:  [F4][F1][      BUF16      ][  F8  ][F3]
+  constexpr int site = 114, left = 4, row = 2;
+  auto data = input();
+  data.rules.clear();
+  data.colCount = 40;
+  data.siteWidth = site;
+  data.masters = {master(0, 0, false, site), master(1, 0, false, 16 * site),
+                  master(2, 0, true, 16 * site), master(3, 0, true, 8 * site),
+                  master(4, 0, true, 4 * site), master(5, 0, true, 3 * site),
+                  master(6, 0, true, 2 * site), master(7, 0, true, site)};
+  data.fillerSetting.fillerMasterIds = {2, 3, 4, 5, 6, 7};
+  data.placedInsts.clear();
+  for (int y = 0; y < data.rowCount; ++y) {
+    for (int x = 0; x < data.colCount;) {
+      const bool wide = y == row && (x == left || x == left + 16);
+      data.placedInsts.push_back({y * data.colCount + x, wide ? 2 : 0, y, x,
+                                  y % 2 ? PhysOrientationE::MX : PhysOrientationE::R0, wide});
+      x += wide ? 16 : 1;
+    }
+  }
+  ImplantLayerCheckerHelper helper;
+  initializeFixture(helper, data, 100);
+  ImplantLayerChecker checker(helper.getGrid(), nullptr, helper.getNetwork());
+  helper.initChecker(checker);
+  fillerRepair::FillerRepairEngine engine(checker);
+  Network& network = *helper.getNetwork();
+  auto* first = network.getNode(row * data.colCount + left);
+  auto* second = network.getNode(row * data.colCount + left + 16);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  Node buffer;
+  buffer.setId(-1);
+  buffer.setMaster(network.getMaster(1));
+  buffer.setType(Node::CELL);
+  buffer.setWidth(DbuX{16 * site});
+  buffer.setHeight(DbuY{kRowHeight});
+  buffer.setBottom(DbuY{row * kRowHeight});
+  buffer.setOrient(PhysOrientationE::R0);
+  for (int offset = 1; offset < 16; ++offset) {
+    buffer.setLeft(DbuX{(left + offset) * site});
+    for (bool reverse : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "offset=" << offset << " reverse=" << reverse);
+      CheckRequest request{&buffer, GridX{left + offset}, GridY{row}, buffer.getOrient(),
+                           {deleteRecord(*first), deleteRecord(*second)}};
+      if (reverse) {
+        std::reverse(request.overlayChanges.begin(), request.overlayChanges.end());
+      }
+      const auto result = engine.repair(request);
+      ASSERT_TRUE(result.hasSolution);
+      EXPECT_EQ(countChanges(result.changes, OpType::Delete), 2u);
+      std::array<int, 32> coverage{};
+      for (const auto& change : result.changes) {
+        if (change.op_ != OpType::Add) {
+          continue;
+        }
+        ASSERT_EQ(change.y_.getStorage(), row * kRowHeight);
+        ASSERT_EQ(change.x_.getStorage() % site, 0);
+        const int start = change.x_.getStorage() / site - left;
+        const int id = network.getMasterId(change.new_lib_cell_);
+        ASSERT_GE(id, 2);
+        const int width = data.masters.at(id).width / site;
+        ASSERT_GE(start, 0);
+        ASSERT_LE(start + width, 32);
+        for (int x = start; x < start + width; ++x) {
+          ++coverage[x];
+        }
+      }
+      for (int x = 0; x < 32; ++x) {
+        EXPECT_EQ(coverage[x], x < offset || x >= offset + 16 ? 1 : 0) << "site=" << x;
+      }
+    }
+  }
+}
+
 TEST_P(FillerRepairIntegrationTest,
        NonExactUnfillableReleasedSiteReturnsNoSolution)
 {
