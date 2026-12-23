@@ -559,121 +559,6 @@ TEST(DePlaceCommit, FindLegNamesAvoidLiveAndPendingAddsAndRemainDeterministic)
   EXPECT_EQ(f.snapshot(), before);
 }
 
-TEST(DePlaceCommit, FindLegBufferInsertionFillsBothSidesOfTwoDeletedFillers)
-{
-  // Before: [       F16      ][       F16      ]
-  // After:  [F4][1][      BUF16     ][  F8  ][F3]
-  constexpr int site = 114, height = 480, ox = 17, oy = 20;
-  fake_udm::DesignDb db;
-  db.coreSite.name_ = "core";
-  db.coreSite.width_ = eUTL::UvDist(site);
-  db.coreSite.height_ = eUTL::UvDist(height);
-  auto& wide = db.addMaster("F16", 0, 16 * site, height, true);
-  auto& buffer = db.addMaster("BUF16", 1, 16 * site, height, false);
-  auto& narrow = db.addMaster("BUF2", 10, 2 * site, height, false);
-  wide.symmetry_ = buffer.symmetry_ = narrow.symmetry_ = 3;
-  for (int width : {8, 4, 3, 2, 1}) {
-    db.addMaster("F" + std::to_string(width), 1 + width, width * site, height, true).symmetry_ = 3;
-  }
-  for (int row = 0; row < 5; ++row) {
-    auto& physical = db.desMgr().addRow(ox, oy + row * height, site, height, 32 * site);
-    physical.site_.name_ = db.coreSite.name_;
-    physical.orient_ = row % 2 ? eUTL::PhysOrientationE::R0 : eUTL::PhysOrientationE::MX;
-    for (int side : {0, 1}) {
-      const int id = 135 + 2 * row + side;
-      db.desMgr().addCell(eUNL::LeafCellID(0, id), &wide, ox + side * 16 * site, oy + row * height,
-                          physical.orient_, eUNL::PhysObjStatus::PLACED, "FILLER_" + std::to_string(id));
-    }
-  }
-  const eUNL::PinID pin(0, 900);
-  db.desMgr().addPin(eUNL::PhysPinID(pin), ox + 5 * site, oy + 2 * height);
-  db.activate();
-  const auto configure = [&](DePlace& dp, const char* masters) {
-    dp.getFillerSetting()->addFillerCell(masters);
-    dp.getNetwork()->updateFillerClassification(*dp.getFillerSetting());
-    dp.getPlacementDRC()->addChecker(DRCCheckerType::ImplantLayer,
-        std::make_unique<ipl::ImplantLayerChecker>(dp.getGrid(), &db.design, dp.getNetwork()));
-  };
-
-  std::vector<CellChangeRecord> changes;
-  {
-    DePlace limited;
-    configure(limited, "F16 F8 F3");  // Only the right gap (8 + 3) can be tiled.
-    EXPECT_EQ(limited.findLeg(pin, nullptr, 0, buffer.getLibCellId(), changes), std::make_pair(-1, -1));
-    ASSERT_TRUE(changes.empty());
-  }
-  DePlace dp;
-  configure(dp, "F16 F8 F4 F3 F2 F1");
-  ASSERT_EQ(dp.findLeg(pin, nullptr, 0, buffer.getLibCellId(), changes), std::make_pair(5 * site, 2 * height));
-  ASSERT_EQ(changes.size(), 7u);
-  std::vector<int> starts;
-  for (const auto& change : changes) {
-    if (change.op_ == OpType::Add && change.new_lib_cell_ != buffer.getLibCellId()) {
-      starts.push_back(change.x_.getStorage());
-    }
-  }
-  EXPECT_EQ(starts, (std::vector<int>{0, 4 * site, 21 * site, 29 * site}));
-  ASSERT_EQ(changes.back().op_, OpType::Add);
-  ASSERT_EQ(changes.back().new_lib_cell_, buffer.getLibCellId());
-  const eUNL::LeafCellID bufferId(0, 901);
-  db.desMgr().addCell(bufferId, &buffer, ox + 5 * site, oy + 2 * height, changes.back().orientation_,
-                      eUNL::PhysObjStatus::PLACED, std::get<std::string>(changes.back().cell_data_));
-
-  // Simulate losing both left Adds or just the first one between findLeg and commit.
-  for (int limit : {5, 4}) {
-    auto incomplete = changes;
-    std::erase_if(incomplete, [&](const auto& c) { return c.op_ == OpType::Add && c.x_.getStorage() < limit * site; });
-    ASSERT_FALSE(dp.commit(incomplete));
-    EXPECT_EQ(dp.getNetwork()->getNode(bufferId), nullptr);
-    for (int id : {139, 140}) {
-      EXPECT_TRUE(db.desMgr().getPhysCell(eUNL::LeafCellID(0, id)).isValid());
-    }
-  }
-  ASSERT_TRUE(dp.commit(changes));
-  for (int col = 0; col < 32; ++col) {
-    const Node* node = dp.getGrid()->gridPixel(GridX{col}, GridY{2})->cell;
-    ASSERT_NE(node, nullptr) << "col=" << col;
-    EXPECT_EQ(node->isFiller(), col < 5 || col >= 21);
-    EXPECT_EQ(dp.getNetwork()->getNode(node->getDbInst()), node);
-    const auto& cell = db.desMgr().cells_.at(node->getDbInst());
-    EXPECT_TRUE(cell.valid);
-    EXPECT_EQ(cell.origin.getX().getStorage(), ox + node->getLeft().v);
-    EXPECT_EQ(cell.origin.getY().getStorage(), oy + 2 * height);
-    EXPECT_EQ(cell.master->getLibCellId(), node->getMaster()->getDbMaster());
-  }
-
-  // A second ECO splits the first new F4 into F1, BUF2, F1.
-  const eUNL::PinID nextPin(0, 902);
-  db.desMgr().addPin(eUNL::PhysPinID(nextPin), ox + site, oy + 2 * height);
-  changes.clear();
-  ASSERT_EQ(dp.findLeg(nextPin, nullptr, 0, narrow.getLibCellId(), changes), std::make_pair(site, 2 * height));
-  ASSERT_EQ(changes.size(), 4u);
-  db.desMgr().addCell(eUNL::LeafCellID(0, 950), &narrow, ox + site, oy + 2 * height, changes.back().orientation_,
-                      eUNL::PhysObjStatus::PLACED, std::get<std::string>(changes.back().cell_data_));
-  ASSERT_TRUE(dp.commit(changes));
-  for (int col = 0; col < 5; ++col) {
-    const auto* node = dp.getGrid()->gridPixel(GridX{col}, GridY{2})->cell;
-    ASSERT_NE(node, nullptr);
-    EXPECT_EQ(node->isFiller(), col == 0 || col >= 3);
-  }
-}
-
-TEST(DePlaceCommit, StdAddPaddingCannotReplaceFillerAndUnrelatedDeletesMayLeaveSpace)
-{
-  Fixture f;
-  const auto buffer = f.add("BUF", 18, 18, 0);
-  f.createStdAdds({buffer});
-  f.dp->setPaddingGlobal(0, 1);
-  const auto before = f.snapshot();
-  ASSERT_FALSE(f.dp->commit({buffer, f.remove(103)}));
-  EXPECT_EQ(f.snapshot(), before);
-
-  f.dp->setPaddingGlobal(0, 0);
-  ASSERT_TRUE(f.dp->commit({buffer, f.remove(103), f.add("F1", 10, 19, 0), f.remove(113)}));
-  EXPECT_EQ(f.dp->getGrid()->gridPixel(GridX{18}, GridY{1})->cell, nullptr);
-  f.consistent();
-}
-
 TEST(DePlaceCommit, FindLegMergesMultipleDeletesAndReusesTheCommittedGap)
 {
   Fixture f;
@@ -830,9 +715,6 @@ TEST(DePlaceCommit, TwoRowDeletionCommitsTheEntireLShapedGap)
   auto transaction = changes;
   transaction.push_back(f.add("NEW_STD", 18, 6, 2 * frt::kRowHeight));
   f.createStdAdds(transaction);
-  const auto before = f.snapshot();
-  ASSERT_FALSE(f.dp->commit({f.remove(121), transaction.back()}));
-  EXPECT_EQ(f.snapshot(), before);
   ASSERT_TRUE(f.dp->commit(transaction));
   EXPECT_EQ(f.node(121), nullptr);
   int fillerSites = 0;

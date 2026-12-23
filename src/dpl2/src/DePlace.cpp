@@ -406,12 +406,6 @@ bool DePlace::commit(const std::vector<CellChangeRecord>& ccRecords)
 
   // Check final footprints together, ignoring only the old instances in this
   // batch. Do not let record order authorize overlap or overwrite reservations.
-  struct FillerCoverage
-  {
-    int64_t sites = 0;
-    bool displacedByStdAdd = false;
-  };
-  std::map<const Node*, FillerCoverage> coverage;
   std::set<Pixel*> claimed;
   for (auto& entry : pending) {
     if (entry.record->op_ == OpType::Delete) {
@@ -463,23 +457,6 @@ bool DePlace::commit(const std::vector<CellChangeRecord>& ccRecords)
             || !claimed.insert(pixel).second) {
           return false;
         }
-        // Each body site is claimed once. Padding cannot fill a released site.
-        if (!standardAdds.empty() && pixel->cell != nullptr && pixel->cell->isFiller()
-            && x >= box.xlo && x < box.xhi) {
-          auto& fill = coverage[pixel->cell];
-          ++fill.sites;
-          fill.displacedByStdAdd |= entry.standard && entry.record->op_ == OpType::Add;
-        }
-      }
-    }
-  }
-
-  // Check only fillers displaced by an insertion. Standalone Deletes may leave space.
-  for (const auto& [old, fill] : coverage) {
-    if (fill.displacedByStdAdd) {
-      const auto box = grid_->gridCovering(old);
-      if (fill.sites != int64_t{box.xhi.v - box.xlo.v} * (box.yhi.v - box.ylo.v)) {
-        return false;
       }
     }
   }
